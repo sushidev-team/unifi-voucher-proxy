@@ -20,8 +20,10 @@ const API: &str = "/proxy/network/integration/v1";
 fn upstream_for(uri: &str, timeout: Duration) -> Upstream {
     Upstream::new(
         &ControllerConfig {
+            name: None,
             host: uri.to_string(),
             api_key: Secret::new("upstream-key"),
+            api_key_env: None,
             tls: TlsConfig::default(),
         },
         timeout,
@@ -310,4 +312,27 @@ async fn other_client_errors_keep_the_controllers_wording_because_it_is_actionab
         .unwrap_err();
     // A client can act on this one, so narrowing it would only cost debuggability.
     assert!(err.to_string().contains("voucher not found"), "{err}");
+}
+
+#[tokio::test]
+async fn reading_one_voucher_reaches_the_right_path() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("{API}/sites/default/hotspot/vouchers/v7")))
+        .and(header("x-api-key", "upstream-key"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"id": "v7", "name": "[reception] Guest"})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let upstream = upstream_for(&server.uri(), Duration::from_secs(5));
+    let body = upstream.get_voucher("default", "v7").await.unwrap();
+    assert_eq!(body["name"], "[reception] Guest");
+
+    // The same id validation guards this path as every other.
+    assert!(upstream.get_voucher("default", "../self").await.is_err());
+    assert!(upstream.get_voucher("../self", "v7").await.is_err());
 }

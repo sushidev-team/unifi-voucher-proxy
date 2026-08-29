@@ -218,6 +218,24 @@ async fn create_vouchers(
     Ok(Json(json!({ "vouchers": made })))
 }
 
+async fn get_voucher(
+    State(s): State<Shared>,
+    headers: HeaderMap,
+    Path((site, id)): Path<(String, String)>,
+) -> Reply {
+    s.check(&headers)?;
+    s.pause().await;
+    let store = s.vouchers.read().expect("voucher store poisoned");
+    store
+        .get(&site)
+        .and_then(|list| list.iter().find(|v| v.id == id))
+        .map(|v| Json(v.to_json()))
+        .ok_or((
+            StatusCode::NOT_FOUND,
+            Json(json!({"message": "Voucher not found"})),
+        ))
+}
+
 async fn delete_voucher(
     State(s): State<Shared>,
     headers: HeaderMap,
@@ -271,7 +289,7 @@ async fn main() -> anyhow::Result<()> {
         )
         .route(
             &format!("{API}/sites/{{site}}/hotspot/vouchers/{{id}}"),
-            axum::routing::delete(delete_voucher),
+            get(get_voucher).delete(delete_voucher),
         )
         .with_state(state);
 

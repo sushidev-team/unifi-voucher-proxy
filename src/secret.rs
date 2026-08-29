@@ -8,7 +8,7 @@ use serde::{Deserialize, Deserializer};
 /// means an accidental `{:?}` in a log line or a panic message cannot leak it.
 /// The inner value is only reachable through [`Secret::expose`], which is easy
 /// to grep for during review.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Secret(String);
 
 impl Secret {

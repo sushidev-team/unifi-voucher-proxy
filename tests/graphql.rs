@@ -80,23 +80,32 @@ async fn harness(build: impl FnOnce(&mut TokenConfig)) -> Harness {
         max_vouchers_per_request: None,
         max_validity_minutes: None,
         rate_limit_per_minute: Some(0),
+        max_vouchers_per_day: None,
+        controller: None,
+        revoke_own_only: false,
         expires_at: None,
     };
     build(&mut token_cfg);
 
     let cfg = Config {
         server: ServerConfig::default(),
-        controller: ControllerConfig {
+        controller: Some(ControllerConfig {
+            name: None,
             host: upstream.uri(),
             api_key: Secret::new(UPSTREAM_KEY),
+            api_key_env: None,
             tls: TlsConfig::default(),
-        },
+        }),
+        controllers: Vec::new(),
         limits: Limits {
             max_vouchers_per_request: 10,
             max_validity_minutes: 1440,
             rate_limit_per_minute: 0,
             rate_limit_per_ip_per_minute: 0,
+            max_vouchers_per_day: 0,
         },
+        attribution: Default::default(),
+        audit: Default::default(),
         tokens: vec![token_cfg],
     };
 
@@ -314,9 +323,16 @@ async fn each_upstream_call_costs_quota_even_within_one_document() {
         .await;
     let errors = res["errors"].as_array().cloned().unwrap_or_default();
     assert!(!errors.is_empty(), "expected a rate-limit error, got {res}");
-    assert!(errors
+    let limited = errors
         .iter()
-        .any(|e| e["extensions"]["code"] == "rate_limited"));
+        .find(|e| e["extensions"]["code"] == "rate_limited")
+        .expect("one of the errors must be the rate limit");
+    // GraphQL answers 200 even here, so the wait rides in the extensions
+    // rather than a Retry-After header.
+    let wait = limited["extensions"]["retryAfterSeconds"]
+        .as_u64()
+        .expect("a rate-limit error must say how long to wait");
+    assert!((1..=60).contains(&wait), "{wait}");
 }
 
 #[tokio::test]
@@ -518,12 +534,17 @@ async fn the_playground_is_served_when_it_is_switched_on() {
             graphql_playground: true,
             ..ServerConfig::default()
         },
-        controller: ControllerConfig {
+        controller: Some(ControllerConfig {
+            name: None,
             host: upstream.uri(),
             api_key: Secret::new(UPSTREAM_KEY),
+            api_key_env: None,
             tls: TlsConfig::default(),
-        },
+        }),
+        controllers: Vec::new(),
         limits: Limits::default(),
+        attribution: Default::default(),
+        audit: Default::default(),
         tokens: vec![TokenConfig {
             name: "test-client".into(),
             hash,
@@ -532,11 +553,14 @@ async fn the_playground_is_served_when_it_is_switched_on() {
             max_vouchers_per_request: None,
             max_validity_minutes: None,
             rate_limit_per_minute: Some(0),
+            max_vouchers_per_day: None,
+            controller: None,
+            revoke_own_only: false,
             expires_at: None,
         }],
     };
     let state = AppState::new(&cfg).unwrap();
-    let app = routes::router_with(state, cfg.server.max_body_bytes, true);
+    let app = routes::router_with(state, &cfg.server);
     let server = TestServer::new(app).unwrap();
 
     let res = server.get("/graphql").add_header("x-api-key", &token).await;
@@ -643,4 +667,165 @@ async fn a_variable_that_does_not_fit_the_input_type_is_rejected() {
         .await;
     assert!(res.get("errors").is_some(), "{res}");
     assert!(h.upstream.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn graphql_does_not_bypass_the_daily_voucher_quota() {
+    let h = harness(|t| t.max_vouchers_per_day = Some(2)).await;
+    Mock::given(method("POST"))
+        .and(path(format!("{API}/sites/default/hotspot/vouchers")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"vouchers": [{"id": "v1"}]})))
+        .mount(&h.upstream)
+        .await;
+
+    let res = h
+        .gql(r#"mutation { createVouchers(siteId: "default", input: {name: "G", count: 2, timeLimitMinutes: 60}) { id } }"#)
+        .await;
+    assert!(Harness::error(&res).is_none(), "{res}");
+
+    let res = h
+        .gql(r#"mutation { createVouchers(siteId: "default", input: {name: "G", count: 1, timeLimitMinutes: 60}) { id } }"#)
+        .await;
+    assert_eq!(
+        Harness::error_code(&res).as_deref(),
+        Some("daily_quota_exceeded"),
+        "{res}"
+    );
+    let wait = res["errors"][0]["extensions"]["retryAfterSeconds"]
+        .as_u64()
+        .expect("the refusal must say when the budget returns");
+    assert!((1..=86_400).contains(&wait), "{wait}");
+
+    // The info query shows the spent budget, so a UI can warn before the wall.
+    let info = h
+        .gql("{ info { maxVouchersPerDay vouchersRemainingToday } }")
+        .await;
+    assert_eq!(info["data"]["info"]["maxVouchersPerDay"], 2);
+    assert_eq!(info["data"]["info"]["vouchersRemainingToday"], 0);
+}
+
+#[tokio::test]
+async fn graphql_stamps_and_enforces_ownership_like_rest() {
+    // One harness with attribution on and a revoke-own-only token.
+    let upstream = MockServer::start().await;
+    let (token, hash) = auth::generate_token().unwrap();
+    let cfg = Config {
+        server: ServerConfig::default(),
+        controller: Some(ControllerConfig {
+            name: None,
+            host: upstream.uri(),
+            api_key: Secret::new(UPSTREAM_KEY),
+            api_key_env: None,
+            tls: TlsConfig::default(),
+        }),
+        controllers: Vec::new(),
+        limits: Limits {
+            rate_limit_per_minute: 0,
+            rate_limit_per_ip_per_minute: 0,
+            ..Limits::default()
+        },
+        attribution: unifi_voucher_proxy::config::AttributionConfig {
+            stamp_token_name: true,
+        },
+        audit: Default::default(),
+        tokens: vec![TokenConfig {
+            name: "test-client".into(),
+            hash,
+            sites: vec!["*".into()],
+            scopes: vec![Scope::VouchersCreate, Scope::VouchersRevoke],
+            max_vouchers_per_request: None,
+            max_validity_minutes: None,
+            rate_limit_per_minute: Some(0),
+            max_vouchers_per_day: None,
+            controller: None,
+            revoke_own_only: true,
+            expires_at: None,
+        }],
+    };
+    let state = AppState::new(&cfg).unwrap();
+    let h = Harness {
+        server: TestServer::new(routes::router(state, cfg.server.max_body_bytes)).unwrap(),
+        token,
+        upstream,
+    };
+
+    Mock::given(method("POST"))
+        .and(path(format!("{API}/sites/default/hotspot/vouchers")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"vouchers": [{"id": "v1"}]})))
+        .mount(&h.upstream)
+        .await;
+    let res = h
+        .gql(r#"mutation { createVouchers(siteId: "default", input: {name: "Guest", timeLimitMinutes: 60}) { id } }"#)
+        .await;
+    assert!(Harness::error(&res).is_none(), "{res}");
+    let sent: Value =
+        serde_json::from_slice(&h.upstream.received_requests().await.unwrap()[0].body).unwrap();
+    assert_eq!(sent["name"], "[test-client] Guest");
+
+    // Revoking someone else's voucher is refused through GraphQL too.
+    Mock::given(method("GET"))
+        .and(path(format!("{API}/sites/default/hotspot/vouchers/vx")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "vx", "name": "[somebody-else] Guest"
+        })))
+        .mount(&h.upstream)
+        .await;
+    let res = h
+        .gql(r#"mutation { revokeVoucher(siteId: "default", voucherId: "vx") { id revoked } }"#)
+        .await;
+    assert_eq!(Harness::error_code(&res).as_deref(), Some("forbidden"));
+
+    // Its own voucher goes through.
+    Mock::given(method("GET"))
+        .and(path(format!("{API}/sites/default/hotspot/vouchers/vm")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "vm", "name": "[test-client] Guest"
+        })))
+        .mount(&h.upstream)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path(format!("{API}/sites/default/hotspot/vouchers/vm")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .expect(1)
+        .mount(&h.upstream)
+        .await;
+    let res = h
+        .gql(r#"mutation { revokeVoucher(siteId: "default", voucherId: "vm") { id revoked } }"#)
+        .await;
+    assert!(Harness::error(&res).is_none(), "{res}");
+    assert_eq!(res["data"]["revokeVoucher"]["revoked"], true);
+}
+
+#[tokio::test]
+async fn a_graphql_retry_with_an_idempotency_key_replays_instead_of_minting() {
+    let h = default_harness().await;
+    Mock::given(method("POST"))
+        .and(path(format!("{API}/sites/default/hotspot/vouchers")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "vouchers": [{"id": "v1", "code": "1234567890"}]
+        })))
+        .expect(1)
+        .mount(&h.upstream)
+        .await;
+
+    let mutation = r#"mutation { createVouchers(siteId: "default", idempotencyKey: "gql-retry-1", input: {name: "Guest", timeLimitMinutes: 60}) { id code } }"#;
+    let first = h.gql(mutation).await;
+    assert!(Harness::error(&first).is_none(), "{first}");
+    let second = h.gql(mutation).await;
+    assert!(Harness::error(&second).is_none(), "{second}");
+    assert_eq!(first["data"], second["data"]);
+
+    // Same key, different input: refused with the same code REST uses.
+    let other = r#"mutation { createVouchers(siteId: "default", idempotencyKey: "gql-retry-1", input: {name: "Guest", count: 5, timeLimitMinutes: 60}) { id } }"#;
+    let res = h.gql(other).await;
+    assert_eq!(
+        Harness::error_code(&res).as_deref(),
+        Some("idempotency_mismatch"),
+        "{res}"
+    );
+
+    // A malformed key never reaches the console.
+    let bad = r#"mutation { createVouchers(siteId: "default", idempotencyKey: "has space", input: {name: "Guest", timeLimitMinutes: 60}) { id } }"#;
+    let res = h.gql(bad).await;
+    assert_eq!(Harness::error_code(&res).as_deref(), Some("bad_request"));
 }

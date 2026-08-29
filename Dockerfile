@@ -34,7 +34,8 @@ ARG PROFILE=release
 COPY --from=builder /build/target/${PROFILE}/unifi-voucher-proxy /usr/local/bin/unifi-voucher-proxy
 
 # 65532 is the conventional "nonroot" uid. No /etc/passwd is needed for a
-# numeric user, and the binary never writes to disk.
+# numeric user, and the binary writes to disk only if you configure the
+# [audit] file sink — which then needs its own writable volume.
 USER 65532:65532
 
 EXPOSE 8080

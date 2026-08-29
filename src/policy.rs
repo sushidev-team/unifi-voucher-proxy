@@ -94,6 +94,25 @@ impl CreateVoucherRequest {
         serde_json::to_value(self)
             .map_err(|e| ProxyError::Internal(anyhow::anyhow!("failed to re-encode body: {e}")))
     }
+
+    /// Prefixes the voucher name with the creating token's stamp.
+    ///
+    /// Applied after [`enforce`](Self::enforce) so the length ceiling judges
+    /// what the client chose, not what the proxy added. The stamp is what lets
+    /// the console's own voucher list answer "who issued this", and what
+    /// `revoke_own_only` later checks against.
+    pub fn stamp(&mut self, token_name: &str) {
+        self.name = format!("{}{}", stamp_prefix(token_name), self.name);
+    }
+}
+
+/// The attribution prefix a token leaves on vouchers it creates.
+///
+/// The trailing space matters: it makes `[reception] Guest` readable, and a
+/// prefix *with* delimiter is what ownership checks compare against, so token
+/// `reception` can never match a voucher stamped by `reception-2`.
+pub fn stamp_prefix(token_name: &str) -> String {
+    format!("[{token_name}] ")
 }
 
 #[cfg(test)]
@@ -221,5 +240,18 @@ mod tests {
                 "{field} should have been rejected"
             );
         }
+    }
+
+    #[test]
+    fn the_stamp_is_a_prefix_with_its_delimiter() {
+        let mut req = CreateVoucherRequest::parse(&valid()).unwrap();
+        req.stamp("reception-iphone");
+        assert_eq!(req.name, "[reception-iphone] Guest");
+        assert_eq!(stamp_prefix("reception-iphone"), "[reception-iphone] ");
+        // The stamped name still round-trips into the upstream body.
+        assert_eq!(
+            req.to_upstream_body().unwrap()["name"],
+            "[reception-iphone] Guest"
+        );
     }
 }

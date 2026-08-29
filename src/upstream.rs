@@ -60,6 +60,19 @@ impl Upstream {
         .await
     }
 
+    /// Reads one voucher. Exists for the `revoke_own_only` check, which has to
+    /// see a voucher's name before agreeing to delete it.
+    pub async fn get_voucher(&self, site: &str, voucher: &str) -> ProxyResult<Value> {
+        let site = validate_id(site, "site id")?;
+        let voucher = validate_id(voucher, "voucher id")?;
+        self.send(
+            Method::GET,
+            format!("/sites/{site}/hotspot/vouchers/{voucher}"),
+            None,
+        )
+        .await
+    }
+
     pub async fn create_vouchers(&self, site: &str, body: &Value) -> ProxyResult<Value> {
         let site = validate_id(site, "site id")?;
         self.send(
@@ -92,11 +105,9 @@ impl Upstream {
             req = req.json(b);
         }
 
-        let res = req.send().await.map_err(|e| {
-            // `e` can render the URL but never the header, so this is safe to
-            // surface. Keep it short — it reaches the client.
-            ProxyError::UpstreamUnreachable(short_reqwest_error(&e))
-        })?;
+        // The error can render the URL but never the header, so classifying
+        // it is safe. Kept short — it reaches the client.
+        let res = req.send().await.map_err(classify_reqwest_error)?;
 
         let status = res.status();
         let text = res.text().await.unwrap_or_default();
@@ -157,16 +168,18 @@ impl Upstream {
     }
 }
 
-/// Trims a reqwest error down to something safe and useful for a client.
+/// Turns a reqwest error into something safe and useful for a client.
 ///
 /// A pinning failure is checked first and by walking the whole source chain:
 /// rustls reports it several levels down, and reqwest classifies it as a
 /// connect error, so the generic buckets would otherwise swallow the one
 /// diagnostic that actually matters — either the console was re-provisioned or
-/// something is impersonating it.
-fn short_reqwest_error(e: &reqwest::Error) -> String {
+/// something is impersonating it. It gets its own error kind
+/// ([`ProxyError::PinMismatch`]) so metrics, audit records and webhooks can
+/// alert on it by name.
+fn classify_reqwest_error(e: reqwest::Error) -> ProxyError {
     let mut chain = vec![e.to_string()];
-    let mut source: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(e);
+    let mut source: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(&e);
     while let Some(s) = source {
         chain.push(s.to_string());
         source = s.source();
@@ -174,18 +187,18 @@ fn short_reqwest_error(e: &reqwest::Error) -> String {
     let full = chain.join(": ");
 
     if full.contains("fingerprint mismatch") {
-        return "certificate fingerprint mismatch — the controller is not the one this proxy is pinned to".to_string();
+        return ProxyError::PinMismatch;
     }
-    if e.is_timeout() {
-        return "timed out".to_string();
-    }
-    if full.contains("invalid peer certificate") || full.contains("UnknownIssuer") {
-        return "the controller's certificate is not trusted — pin its fingerprint with `fetch-fingerprint`".to_string();
-    }
-    if e.is_connect() {
-        return "connection refused or host unreachable".to_string();
-    }
-    "request failed".to_string()
+    let short = if e.is_timeout() {
+        "timed out"
+    } else if full.contains("invalid peer certificate") || full.contains("UnknownIssuer") {
+        "the controller's certificate is not trusted — pin its fingerprint with `fetch-fingerprint`"
+    } else if e.is_connect() {
+        "connection refused or host unreachable"
+    } else {
+        "request failed"
+    };
+    ProxyError::UpstreamUnreachable(short.to_string())
 }
 
 /// Bounds a message coming from the controller before it is echoed anywhere.

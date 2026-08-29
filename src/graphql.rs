@@ -18,6 +18,7 @@ use serde_json::json;
 
 use crate::config::Scope;
 use crate::error::ProxyError;
+use crate::idempotency::IdempotencyCache;
 use crate::model::{Site, Voucher};
 use crate::policy::CreateVoucherRequest;
 use crate::state::{Caller, SharedState};
@@ -42,6 +43,7 @@ pub fn schema() -> ProxySchema {
 pub(crate) fn to_gql(err: ProxyError) -> async_graphql::Error {
     let status = err.status().as_u16();
     let kind = err.kind().to_string();
+    let retry_after = err.retry_after_seconds();
     let message = match &err {
         // Internal detail is logged, not returned — same rule as the REST side.
         ProxyError::Internal(e) => {
@@ -53,6 +55,11 @@ pub(crate) fn to_gql(err: ProxyError) -> async_graphql::Error {
     async_graphql::Error::new(message).extend_with(|_, e| {
         e.set("code", kind.clone());
         e.set("status", status as i32);
+        // The GraphQL layer answers 200 even for these, so the wait rides in
+        // the extensions instead of a Retry-After header.
+        if let Some(secs) = retry_after {
+            e.set("retryAfterSeconds", secs);
+        }
     })
 }
 
@@ -67,11 +74,17 @@ fn ctx_parts<'a>(ctx: &'a Context<'_>) -> async_graphql::Result<(&'a SharedState
 pub struct TokenInfo {
     /// The token's label, as it appears in the audit log.
     pub name: String,
+    /// Which controller this token's requests go to.
+    pub controller: String,
     /// Site ids this token may use; `["*"]` means all of them.
     pub sites: Vec<String>,
     pub scopes: Vec<String>,
     pub max_vouchers_per_request: i32,
     pub max_validity_minutes: i64,
+    /// Daily voucher ceiling; absent means unlimited.
+    pub max_vouchers_per_day: Option<i64>,
+    /// What is left of today's budget; absent when there is no ceiling.
+    pub vouchers_remaining_today: Option<i64>,
 }
 
 /// Result of revoking a voucher.
@@ -119,9 +132,15 @@ impl Query {
     /// What this token may do. Needs no scope — a client is always allowed to
     /// ask about itself, and it is how a UI knows which controls to show.
     async fn info(&self, ctx: &Context<'_>) -> async_graphql::Result<TokenInfo> {
-        let (_, caller) = ctx_parts(ctx)?;
+        let (state, caller) = ctx_parts(ctx)?;
+        let live = state.live();
+        let daily = caller.token.effective_max_vouchers_per_day(&live.limits);
+        let remaining = live
+            .voucher_quota
+            .remaining_today(&caller.token, time::OffsetDateTime::now_utc());
         Ok(TokenInfo {
             name: caller.token.name.clone(),
+            controller: live.controller_name_for(&caller.token).to_string(),
             sites: caller.token.sites.clone(),
             scopes: caller
                 .token
@@ -131,6 +150,8 @@ impl Query {
                 .collect(),
             max_vouchers_per_request: caller.ceilings.max_vouchers as i32,
             max_validity_minutes: caller.ceilings.max_validity_minutes as i64,
+            max_vouchers_per_day: (daily > 0).then_some(i64::from(daily)),
+            vouchers_remaining_today: remaining.map(|r| r as i64),
         })
     }
 
@@ -139,10 +160,15 @@ impl Query {
         let (state, caller) = ctx_parts(ctx)?;
         let live = state.live();
         caller.require_scope(Scope::SitesRead).map_err(to_gql)?;
-        caller.charge(&live.rate, "graphql:sites").map_err(to_gql)?;
+        caller.charge(&live, "graphql:sites").map_err(to_gql)?;
 
         let up = std::time::Instant::now();
-        let body = live.upstream.list_sites().await.map_err(to_gql)?;
+        let body = live
+            .upstream_for(&caller.token)
+            .map_err(to_gql)?
+            .list_sites()
+            .await
+            .map_err(to_gql)?;
         state
             .metrics
             .record_upstream(up.elapsed().as_millis() as u64);
@@ -162,13 +188,12 @@ impl Query {
         let live = state.live();
         caller.require_scope(Scope::VouchersRead).map_err(to_gql)?;
         caller.require_site(&site_id).map_err(to_gql)?;
-        caller
-            .charge(&live.rate, "graphql:vouchers")
-            .map_err(to_gql)?;
+        caller.charge(&live, "graphql:vouchers").map_err(to_gql)?;
 
         let up = std::time::Instant::now();
         let body = live
-            .upstream
+            .upstream_for(&caller.token)
+            .map_err(to_gql)?
             .list_vouchers(&site_id)
             .await
             .map_err(to_gql)?;
@@ -184,11 +209,15 @@ pub struct Mutation;
 #[Object]
 impl Mutation {
     /// Creates vouchers and returns them.
+    ///
+    /// `idempotencyKey` makes retries safe: repeating the mutation with the
+    /// same key and input replays the stored result instead of minting again.
     async fn create_vouchers(
         &self,
         ctx: &Context<'_>,
         site_id: String,
         input: CreateVoucherInput,
+        idempotency_key: Option<String>,
     ) -> async_graphql::Result<Vec<Voucher>> {
         let (state, caller) = ctx_parts(ctx)?;
         let live = state.live();
@@ -199,18 +228,57 @@ impl Mutation {
         // Same ordering as the REST route: the quota is spent before policy
         // looks at caller-supplied values, so a stream of rejects is not free.
         caller
-            .charge(&live.rate, "graphql:createVouchers")
+            .charge(&live, "graphql:createVouchers")
             .map_err(to_gql)?;
+        if let Some(key) = &idempotency_key {
+            IdempotencyCache::validate_key(key).map_err(to_gql)?;
+        }
 
-        let request: CreateVoucherRequest = input.into();
+        let mut request: CreateVoucherRequest = input.into();
         request.enforce(caller.ceilings).map_err(to_gql)?;
+        if live.attribution.stamp_token_name {
+            request.stamp(caller.name());
+        }
+        let upstream_body = request.to_upstream_body().map_err(to_gql)?;
+        let client = live.upstream_for(&caller.token).map_err(to_gql)?;
+
+        // A replay answers from the store before the daily budget or the
+        // console are touched. The fingerprint covers the *upstream* body, so
+        // "same key, same input" replays and "same key, other input" refuses —
+        // the same rule the REST route applies.
+        let body_hash = IdempotencyCache::body_hash(&upstream_body);
+        if let Some(key) = &idempotency_key {
+            if let Some(stored) = live
+                .idempotency
+                .lookup(caller.name(), key, &body_hash)
+                .map_err(to_gql)?
+            {
+                return Ok(Voucher::list(&stored));
+            }
+        }
+
+        // Same rule as the REST route: the daily budget is charged only for a
+        // request everything else has accepted, and refunded when the console
+        // then fails.
+        caller
+            .charge_vouchers(&live, request.count, "graphql:createVouchers")
+            .map_err(to_gql)?;
 
         let up = std::time::Instant::now();
-        let body = live
-            .upstream
-            .create_vouchers(&site_id, &request.to_upstream_body().map_err(to_gql)?)
-            .await
-            .map_err(to_gql)?;
+        let body = match client.create_vouchers(&site_id, &upstream_body).await {
+            Ok(body) => body,
+            Err(e) => {
+                live.voucher_quota.refund(
+                    &caller.token,
+                    request.count,
+                    time::OffsetDateTime::now_utc(),
+                );
+                return Err(to_gql(e));
+            }
+        };
+        if let Some(key) = &idempotency_key {
+            live.idempotency.store(caller.name(), key, body_hash, &body);
+        }
         state
             .metrics
             .record_upstream(up.elapsed().as_millis() as u64);
@@ -234,11 +302,20 @@ impl Mutation {
             .map_err(to_gql)?;
         caller.require_site(&site_id).map_err(to_gql)?;
         caller
-            .charge(&live.rate, "graphql:revokeVoucher")
+            .charge(&live, "graphql:revokeVoucher")
             .map_err(to_gql)?;
 
+        let client = live.upstream_for(&caller.token).map_err(to_gql)?;
         let up = std::time::Instant::now();
-        live.upstream
+        // Same ownership rule as the REST route; see `delete_voucher` there.
+        if caller.token.revoke_own_only {
+            let fetched = client
+                .get_voucher(&site_id, &voucher_id)
+                .await
+                .map_err(to_gql)?;
+            caller.require_voucher_ownership(&fetched).map_err(to_gql)?;
+        }
+        client
             .delete_voucher(&site_id, &voucher_id)
             .await
             .map_err(to_gql)?;

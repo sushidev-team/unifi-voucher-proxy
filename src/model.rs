@@ -98,6 +98,15 @@ impl Site {
     }
 }
 
+/// Reads one voucher out of a "get single voucher" reply.
+///
+/// Firmware differs here as everywhere: some revisions answer with the bare
+/// object, others wrap it in the same envelopes the list endpoints use — so
+/// the bare shape is tried first and the envelope's first entry after that.
+pub fn single_voucher(body: &Value) -> Option<Voucher> {
+    Voucher::from_json(body).or_else(|| Voucher::list(body).into_iter().next())
+}
+
 impl Voucher {
     pub fn from_json(v: &Value) -> Option<Self> {
         let id = as_str(v.get("id")).or_else(|| as_str(v.get("_id")))?;
@@ -212,5 +221,20 @@ mod tests {
     fn accepts_numeric_strings_for_int_fields() {
         let v = Voucher::from_json(&json!({"id": "v", "timeLimitMinutes": "480"})).unwrap();
         assert_eq!(v.time_limit_minutes, Some(480));
+    }
+
+    #[test]
+    fn a_single_voucher_is_read_bare_or_from_any_envelope() {
+        let bare = json!({"id": "v1", "name": "[t] Guest"});
+        assert_eq!(
+            single_voucher(&bare).unwrap().name.as_deref(),
+            Some("[t] Guest")
+        );
+
+        let enveloped = json!({"data": [{"id": "v2", "name": "[t] Other"}]});
+        assert_eq!(single_voucher(&enveloped).unwrap().id, "v2");
+
+        assert!(single_voucher(&json!({"data": []})).is_none());
+        assert!(single_voucher(&json!(null)).is_none());
     }
 }

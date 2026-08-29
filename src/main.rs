@@ -68,9 +68,24 @@ enum Command {
             default_value = "http://127.0.0.1:8080/healthz"
         )]
         url: String,
+
+        /// Skip certificate verification. For probing a listener that serves
+        /// `server.tls` with a self-signed certificate over loopback — the
+        /// container healthcheck's situation, where the hop never leaves the
+        /// machine.
+        #[arg(long, env = "UVP_HEALTHCHECK_INSECURE")]
+        insecure: bool,
     },
     /// Validate a config file and print what it grants, without starting up.
     CheckConfig {
+        #[arg(short, long, env = "UVP_CONFIG", default_value = "config.toml")]
+        config: PathBuf,
+    },
+    /// Probe everything end-to-end: config, every controller's reachability,
+    /// its certificate pin, and whether it accepts the API key. Exits non-zero
+    /// when something is broken — the first command to run when "it doesn't
+    /// work".
+    Doctor {
         #[arg(short, long, env = "UVP_CONFIG", default_value = "config.toml")]
         config: PathBuf,
     },
@@ -87,8 +102,9 @@ async fn main() -> Result<()> {
             allow_weak,
         }) => hash_token(&name, token, stdin, allow_weak),
         Some(Command::FetchFingerprint { host }) => fetch_fingerprint(&host).await,
-        Some(Command::Healthcheck { url }) => healthcheck(&url).await,
+        Some(Command::Healthcheck { url, insecure }) => healthcheck(&url, insecure).await,
         Some(Command::CheckConfig { config }) => check_config(&config),
+        Some(Command::Doctor { config }) => doctor(&config).await,
         Some(Command::Serve { config }) => serve(&config).await,
         None => serve(&PathBuf::from("config.toml")).await,
     }
@@ -117,15 +133,17 @@ async fn serve(path: &Path) -> Result<()> {
     // and there is nothing to re-read if the state does not remember where it
     // came from.
     let state = AppState::with_path(&cfg, Some(path.to_path_buf()))?;
-    let app = routes::router_with(
-        state.clone(),
-        cfg.server.max_body_bytes,
-        cfg.server.graphql_playground,
-    );
+    let app = routes::router_with(state.clone(), &cfg.server);
 
-    let listener = TcpListener::bind(cfg.server.bind)
-        .await
-        .with_context(|| format!("cannot bind {}", cfg.server.bind))?;
+    // With server.tls the listener speaks HTTPS itself; the material is loaded
+    // before anything binds so a bad file is a startup error, not a surprise
+    // on the first connection.
+    let listener_tls = match &cfg.server.tls {
+        Some(tls_cfg) => Some(axum_server::tls_rustls::RustlsConfig::from_config(
+            std::sync::Arc::new(tls::server_config(&tls_cfg.cert_file, &tls_cfg.key_file)?),
+        )),
+        None => None,
+    };
 
     // Metrics get a socket of their own so that who may read them is a bind
     // address rather than another credential. Absent config, they do not exist.
@@ -147,11 +165,21 @@ async fn serve(path: &Path) -> Result<()> {
 
     spawn_reload_on_sighup(state.clone());
 
+    let controllers = cfg
+        .controller_list()
+        .iter()
+        .map(|c| format!("{} ({})", c.effective_name(), c.host))
+        .collect::<Vec<_>>()
+        .join(", ");
     tracing::info!(
         bind = %cfg.server.bind,
-        controller = %cfg.controller.host,
+        https = listener_tls.is_some(),
+        controllers = %controllers,
         tokens = cfg.tokens.len(),
-        pinned = cfg.controller.tls.fingerprint_sha256.is_some(),
+        pinned = cfg
+            .controller_list()
+            .iter()
+            .all(|c| c.tls.fingerprint_sha256.is_some()),
         "unifi-voucher-proxy {} listening",
         env!("CARGO_PKG_VERSION")
     );
@@ -159,31 +187,55 @@ async fn serve(path: &Path) -> Result<()> {
     // `into_make_service_with_connect_info` is what puts the peer address in
     // the request extensions; without it the pre-auth rate limit has no key to
     // count against and silently does nothing.
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown_signal())
-    .await
-    .context("server error")
+    let make_service = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
+    match listener_tls {
+        Some(tls_config) => {
+            // axum-server drives the TLS listener and has its own shutdown
+            // signalling; the same signals as the plain path feed it.
+            let handle = axum_server::Handle::new();
+            let watcher = handle.clone();
+            tokio::spawn(async move {
+                shutdown_signal().await;
+                watcher.graceful_shutdown(Some(Duration::from_secs(10)));
+            });
+            axum_server::bind_rustls(cfg.server.bind, tls_config)
+                .handle(handle)
+                .serve(make_service)
+                .await
+                .context("server error")
+        }
+        None => {
+            let listener = TcpListener::bind(cfg.server.bind)
+                .await
+                .with_context(|| format!("cannot bind {}", cfg.server.bind))?;
+            axum::serve(listener, make_service)
+                .with_graceful_shutdown(shutdown_signal())
+                .await
+                .context("server error")
+        }
+    }
 }
 
 /// Configuration that works but weakens the guarantees is called out on every
 /// start, not silently accepted.
 fn warn_about_weak_settings(cfg: &Config) {
-    if cfg.controller.tls.insecure_skip_verify && !cfg.controller.tls.silence_insecure_warning {
-        tracing::warn!(
-            "controller.tls.insecure_skip_verify is on — the connection to the controller is \
-             unauthenticated and an on-path attacker could capture the API key. Run \
-             `unifi-voucher-proxy fetch-fingerprint` and pin the certificate instead."
-        );
-    }
-    if cfg.controller.tls.allow_plaintext && cfg.controller.is_plaintext() {
-        tracing::warn!(
-            "controller.host is plaintext http:// and allow_plaintext is on — the full-control \
-             API key travels unencrypted. This is only safe if a TLS-terminating sidecar on this \
-             host is doing the encryption."
-        );
+    for c in cfg.controller_list() {
+        if c.tls.insecure_skip_verify && !c.tls.silence_insecure_warning {
+            tracing::warn!(
+                controller = c.effective_name(),
+                "tls.insecure_skip_verify is on — the connection to the controller is \
+                 unauthenticated and an on-path attacker could capture the API key. Run \
+                 `unifi-voucher-proxy fetch-fingerprint` and pin the certificate instead."
+            );
+        }
+        if c.tls.allow_plaintext && c.is_plaintext() {
+            tracing::warn!(
+                controller = c.effective_name(),
+                "host is plaintext http:// and allow_plaintext is on — the full-control \
+                 API key travels unencrypted. This is only safe if a TLS-terminating sidecar on \
+                 this host is doing the encryption."
+            );
+        }
     }
     if cfg.limits.rate_limit_per_ip_per_minute == 0 {
         tracing::warn!(
@@ -281,9 +333,13 @@ async fn fetch_fingerprint(host: &str) -> Result<()> {
     Ok(())
 }
 
-async fn healthcheck(url: &str) -> Result<()> {
+async fn healthcheck(url: &str, insecure: bool) -> Result<()> {
+    let tls_cfg = unifi_voucher_proxy::config::TlsConfig {
+        insecure_skip_verify: insecure,
+        ..Default::default()
+    };
     let client = reqwest::Client::builder()
-        .use_preconfigured_tls(tls::client_config(&Default::default())?)
+        .use_preconfigured_tls(tls::client_config(&tls_cfg)?)
         .timeout(Duration::from_secs(5))
         .build()
         .context("failed to build the healthcheck client")?;
@@ -299,37 +355,48 @@ async fn healthcheck(url: &str) -> Result<()> {
     }
 }
 
+fn tls_summary(c: &unifi_voucher_proxy::config::ControllerConfig) -> String {
+    if c.is_plaintext() {
+        return "NONE — plaintext http://, the API key travels unencrypted".to_string();
+    }
+    match (&c.tls.fingerprint_sha256, c.tls.insecure_skip_verify) {
+        (Some(fps), _) => match fps.len() {
+            1 => format!("pinned to {}", fps[0]),
+            n => format!("pinned to any of {n}: {}", fps.join(", ")),
+        },
+        (None, true) if c.tls.silence_insecure_warning => {
+            "INSECURE — certificate not verified (startup warning silenced)".to_string()
+        }
+        (None, true) => "INSECURE — certificate not verified".to_string(),
+        (None, false) => "standard WebPKI verification".to_string(),
+    }
+}
+
 fn check_config(path: &Path) -> Result<()> {
     let cfg = Config::load(Some(path))?;
+    let multi = cfg.controller_list().len() > 1;
     println!("Config OK: {}\n", path.display());
-    println!("  controller     {}", cfg.controller.host);
-    println!(
-        "  tls            {}",
-        if cfg.controller.is_plaintext() {
-            "NONE — plaintext http://, the API key travels unencrypted".to_string()
-        } else {
-            match (
-                &cfg.controller.tls.fingerprint_sha256,
-                cfg.controller.tls.insecure_skip_verify,
-            ) {
-                (Some(fps), _) => match fps.len() {
-                    1 => format!("pinned to {}", fps[0]),
-                    n => format!("pinned to any of {n}: {}", fps.join(", ")),
-                },
-                (None, true) if cfg.controller.tls.silence_insecure_warning => {
-                    "INSECURE — certificate not verified (startup warning silenced)".to_string()
-                }
-                (None, true) => "INSECURE — certificate not verified".to_string(),
-                (None, false) => "standard WebPKI verification".to_string(),
-            }
-        }
-    );
+    for c in cfg.controller_list() {
+        println!("  controller     {} ({})", c.effective_name(), c.host);
+        println!("    tls          {}", tls_summary(c));
+    }
     println!("  bind           {}", cfg.server.bind);
     println!(
-        "  global limits  {} vouchers/request, {} min validity, {} req/min",
+        "  listener tls   {}",
+        match &cfg.server.tls {
+            Some(tls) => format!("serving HTTPS with {}", tls.cert_file.display()),
+            None => "NONE — plaintext HTTP, client tokens travel unencrypted".to_string(),
+        }
+    );
+    println!(
+        "  global limits  {} vouchers/request, {} min validity, {} req/min{}",
         cfg.limits.max_vouchers_per_request,
         cfg.limits.max_validity_minutes,
-        cfg.limits.rate_limit_per_minute
+        cfg.limits.rate_limit_per_minute,
+        match cfg.limits.max_vouchers_per_day {
+            0 => String::new(),
+            n => format!(", {n} vouchers/day"),
+        }
     );
     println!(
         "  pre-auth       {}",
@@ -338,11 +405,32 @@ fn check_config(path: &Path) -> Result<()> {
             n => format!("{n} req/min per client IP"),
         }
     );
+    if cfg.attribution.stamp_token_name {
+        println!("  attribution    voucher names carry the creating token's stamp");
+    }
+    if let Some(file) = &cfg.audit.file {
+        println!("  audit file     {}", file.display());
+    }
+    if let Some(hook) = &cfg.audit.webhook {
+        println!(
+            "  audit webhook  {} ({} events)",
+            hook.url,
+            hook.events.len()
+        );
+    }
     println!("\n  tokens ({}):", cfg.tokens.len());
     for t in &cfg.tokens {
         auth::load_hash_check(&t.hash)?;
+        let controller = if multi {
+            format!(
+                " controller={}",
+                t.controller.as_deref().unwrap_or("default")
+            )
+        } else {
+            String::new()
+        };
         println!(
-            "    {:<16} sites={:<24} scopes={} (max {} vouchers, {} min, {} req/min)",
+            "    {:<16} sites={:<24} scopes={} (max {} vouchers, {} min, {} req/min{}){}{}",
             t.name,
             t.sites.join(","),
             t.scopes
@@ -353,8 +441,71 @@ fn check_config(path: &Path) -> Result<()> {
             t.effective_max_vouchers(&cfg.limits),
             t.effective_max_validity(&cfg.limits),
             t.effective_rate_limit(&cfg.limits),
+            match t.effective_max_vouchers_per_day(&cfg.limits) {
+                0 => String::new(),
+                n => format!(", {n}/day"),
+            },
+            controller,
+            if t.revoke_own_only {
+                " revoke-own-only"
+            } else {
+                ""
+            },
         );
     }
+    Ok(())
+}
+
+/// Probes the whole chain the way `serve` would use it, and says what it finds.
+///
+/// `check-config` answers "is this file coherent"; this answers "will it
+/// actually work": every controller is dialled with the configured TLS policy
+/// and key, so an unreachable host, a stale certificate pin and a revoked API
+/// key each show up as themselves instead of as a mysterious 502 later.
+async fn doctor(path: &Path) -> Result<()> {
+    let cfg = Config::load(Some(path))?;
+    println!("Config OK: {}\n", path.display());
+
+    let mut failures = 0;
+    for c in cfg.controller_list() {
+        println!("  {} ({})", c.effective_name(), c.host);
+        println!("    tls        {}", tls_summary(c));
+        let upstream =
+            unifi_voucher_proxy::upstream::Upstream::new(c, cfg.server.upstream_timeout)?;
+        match upstream.list_sites().await {
+            Ok(body) => {
+                let sites = unifi_voucher_proxy::model::Site::list(&body);
+                println!(
+                    "    reachable  yes — key accepted, {} site(s) visible",
+                    sites.len()
+                );
+            }
+            Err(e) => {
+                println!("    FAILED     {e}");
+                failures += 1;
+            }
+        }
+    }
+
+    println!("\n  tokens ({}):", cfg.tokens.len());
+    let now = time::OffsetDateTime::now_utc();
+    for t in &cfg.tokens {
+        auth::load_hash_check(&t.hash)?;
+        let state = match t.expires_in(now) {
+            Some(d) if d.is_negative() => "EXPIRED",
+            Some(_) => "ok (expires)",
+            None => "ok",
+        };
+        println!("    {:<16} {state}", t.name);
+        if t.is_expired_at(now) {
+            failures += 1;
+        }
+    }
+
+    if failures > 0 {
+        anyhow::bail!("{failures} problem(s) found");
+    }
+    println!("\nEverything answers.");
     Ok(())
 }
 

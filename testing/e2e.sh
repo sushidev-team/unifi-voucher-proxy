@@ -58,6 +58,13 @@ fingerprint_sha256 = "$FINGERPRINT"
 max_vouchers_per_request = 2
 max_validity_minutes = 43200
 rate_limit_per_minute = 0
+max_vouchers_per_day = 50
+
+[attribution]
+stamp_token_name = true
+
+[audit]
+file = "$SP/audit.jsonl"
 
 [[tokens]]
 name = "e2e-test"
@@ -180,7 +187,46 @@ gql "$RO_TOKEN" "mutation { createVouchers(siteId: \"$SITE\", input: {name: \"x\
   | grep -q 'forbidden' && ok "graphql enforces scopes too" || bad "graphql scopes" "not refused"
 
 echo
+echo "── operational endpoints ──"
+check "/readyz says ready with a live console" 200 "$(status $BASE/readyz)"
+check "/openapi.json needs a token" 401 "$(status $BASE/openapi.json)"
+body -H "X-API-KEY: $TOKEN" $BASE/openapi.json | grep -q '"openapi"' \
+  && ok "the OpenAPI document is served" || bad "openapi" "no document"
+"$BIN" doctor --config "$SP/e2e-config.toml" >"$SP/doctor.log" 2>&1 \
+  && ok "doctor finds everything answering" || bad "doctor" "$(tail -1 "$SP/doctor.log")"
+
+echo
+echo "── idempotent creation ──"
+IDEM_BODY='{"name":"proxy-e2e-idem","count":1,"timeLimitMinutes":60}'
+FIRST=$(body -X POST -H "X-API-KEY: $TOKEN" -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: e2e-retry-1' -d "$IDEM_BODY" "$API/sites/$SITE/hotspot/vouchers")
+REPLAY_HDR=$(curl -s -D - -o /dev/null -X POST -H "X-API-KEY: $TOKEN" -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: e2e-retry-1' -d "$IDEM_BODY" "$API/sites/$SITE/hotspot/vouchers" \
+  | grep -ci '^idempotent-replay: true' || true)
+[ "$REPLAY_HDR" = "1" ] && ok "a retried create replays instead of minting again" \
+                        || bad "idempotency" "no Idempotent-Replay header on the retry"
+IDEM_COUNT=$(body -H "X-API-KEY: $TOKEN" "$API/sites/$SITE/hotspot/vouchers" | grep -o "proxy-e2e-idem" | wc -l | tr -d ' ')
+[ "$IDEM_COUNT" = "1" ] && ok "exactly one voucher exists after the retry" \
+                        || bad "idempotency" "$IDEM_COUNT vouchers named proxy-e2e-idem"
+check "the same key with another body is refused" 422 \
+  "$(status -X POST -H "X-API-KEY: $TOKEN" -H 'Content-Type: application/json' \
+     -H 'Idempotency-Key: e2e-retry-1' -d '{"name":"different","count":1,"timeLimitMinutes":60}' \
+     "$API/sites/$SITE/hotspot/vouchers")"
+IDEM_ID=$(echo "$FIRST" | python3 -c '
+import sys,json
+d=json.load(sys.stdin)
+rows = d.get("vouchers") or d.get("data") or []
+print(rows[0]["id"] if rows else "")' 2>/dev/null)
+
+echo
+echo "── attribution ──"
+body -H "X-API-KEY: $TOKEN" "$API/sites/$SITE/hotspot/vouchers" | grep -q '\[e2e-test\] proxy-e2e-idem' \
+  && ok "created vouchers carry the token's stamp" || bad "attribution" "no stamp on the voucher name"
+
+echo
 echo "── cleanup ──"
+[ -n "$IDEM_ID" ] && check "revoked $IDEM_ID" 200 \
+  "$(status -X DELETE -H "X-API-KEY: $TOKEN" "$API/sites/$SITE/hotspot/vouchers/$IDEM_ID")"
 for id in "$VID" "$GID"; do
   [ -n "$id" ] && check "revoked $id" 200 \
     "$(status -X DELETE -H "X-API-KEY: $TOKEN" "$API/sites/$SITE/hotspot/vouchers/$id")"
@@ -201,6 +247,11 @@ else ok "the controller key never appears in the log"; fi
 if grep -qF "$TOKEN" "$SP/proxy.log"; then
   bad "client tokens stayed out of the log" "FOUND IN LOG"
 else ok "client tokens never appear in the log"; fi
+grep -q '"action":"vouchers:create"' "$SP/audit.jsonl" 2>/dev/null \
+  && ok "the audit file records creations too" || bad "audit file" "no create line in $SP/audit.jsonl"
+if grep -qF "$TOKEN" "$SP/audit.jsonl" 2>/dev/null; then
+  bad "client tokens stayed out of the audit file" "FOUND"
+else ok "client tokens never appear in the audit file"; fi
 
 echo
 printf '\033[1m%d passed, %d failed\033[0m\n' "$pass" "$fail"

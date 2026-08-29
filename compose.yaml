@@ -11,6 +11,9 @@ services:
       - "127.0.0.1:9090:9090"
     volumes:
       - ./config.toml:/etc/unifi-voucher-proxy/config.toml:ro
+      # For the [audit] file sink: the image runs read-only, so the audit file
+      # needs a writable volume of its own.
+      # - ./audit:/var/log/unifi-voucher-proxy
     environment:
       # Keep the controller key out of the config file and out of your backups.
       UVP_CONTROLLER__API_KEY: ${UNIFI_API_KEY:?set UNIFI_API_KEY in .env}

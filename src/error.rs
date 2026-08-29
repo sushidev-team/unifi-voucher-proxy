@@ -25,8 +25,22 @@ pub enum ProxyError {
     #[error("{0}")]
     BadRequest(String),
 
+    /// Over the per-minute budget. Carries how long until the next unit frees
+    /// up, which goes out as a `Retry-After` header so clients can pace
+    /// themselves instead of guessing.
     #[error("rate limit exceeded — slow down")]
-    RateLimited,
+    RateLimited { retry_after: std::time::Duration },
+
+    /// The daily voucher quota is spent. Also carries the wait — until the
+    /// quota's UTC day rolls over.
+    #[error("daily voucher quota exhausted — it resets at midnight UTC")]
+    DailyQuotaExceeded { retry_after: std::time::Duration },
+
+    /// An `Idempotency-Key` was reused with a different request body.
+    /// Answering with the stored response would hand the client vouchers it
+    /// did not ask for, so the reuse is refused instead.
+    #[error("this Idempotency-Key was already used with a different request body")]
+    IdempotencyMismatch,
 
     #[error("this proxy only forwards hotspot voucher operations")]
     NotAllowed,
@@ -39,6 +53,13 @@ pub enum ProxyError {
     #[error("cannot reach the UniFi controller: {0}")]
     UpstreamUnreachable(String),
 
+    /// The controller presented a certificate that is not the pinned one. Its
+    /// own error kind because it is the one upstream failure that is either an
+    /// attack or a re-provisioned console — both worth alerting on, neither
+    /// worth burying under "unreachable".
+    #[error("cannot reach the UniFi controller: certificate fingerprint mismatch — the controller is not the one this proxy is pinned to")]
+    PinMismatch,
+
     #[error("internal proxy error")]
     Internal(#[from] anyhow::Error),
 }
@@ -49,11 +70,14 @@ impl ProxyError {
             ProxyError::Unauthorized => StatusCode::UNAUTHORIZED,
             ProxyError::TokenExpired(_) => StatusCode::UNAUTHORIZED,
             ProxyError::Forbidden(_) => StatusCode::FORBIDDEN,
+            ProxyError::IdempotencyMismatch => StatusCode::UNPROCESSABLE_ENTITY,
             ProxyError::NotAllowed => StatusCode::FORBIDDEN,
             ProxyError::BadRequest(_) => StatusCode::BAD_REQUEST,
-            ProxyError::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+            ProxyError::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
+            ProxyError::DailyQuotaExceeded { .. } => StatusCode::TOO_MANY_REQUESTS,
             ProxyError::Upstream { status, .. } => *status,
             ProxyError::UpstreamUnreachable(_) => StatusCode::BAD_GATEWAY,
+            ProxyError::PinMismatch => StatusCode::BAD_GATEWAY,
             ProxyError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -64,13 +88,35 @@ impl ProxyError {
             ProxyError::Unauthorized => "unauthorized",
             ProxyError::TokenExpired(_) => "token_expired",
             ProxyError::Forbidden(_) => "forbidden",
+            ProxyError::IdempotencyMismatch => "idempotency_mismatch",
             ProxyError::NotAllowed => "not_allowed",
             ProxyError::BadRequest(_) => "bad_request",
-            ProxyError::RateLimited => "rate_limited",
+            ProxyError::RateLimited { .. } => "rate_limited",
+            ProxyError::DailyQuotaExceeded { .. } => "daily_quota_exceeded",
             ProxyError::Upstream { .. } => "upstream_error",
             ProxyError::UpstreamUnreachable(_) => "upstream_unreachable",
+            ProxyError::PinMismatch => "pin_mismatch",
             ProxyError::Internal(_) => "internal",
         }
+    }
+
+    /// How long the caller should wait before trying again, where that is
+    /// knowable. Rendered as the `Retry-After` header and the
+    /// `retryAfterSeconds` GraphQL extension.
+    pub fn retry_after(&self) -> Option<std::time::Duration> {
+        match self {
+            ProxyError::RateLimited { retry_after }
+            | ProxyError::DailyQuotaExceeded { retry_after } => Some(*retry_after),
+            _ => None,
+        }
+    }
+
+    /// The wait as whole seconds, rounded up — a `Retry-After: 0` would invite
+    /// an immediate retry of a request that was just refused.
+    pub fn retry_after_seconds(&self) -> Option<u64> {
+        self.retry_after()
+            .map(|d| d.as_secs() + u64::from(d.subsec_nanos() > 0))
+            .map(|s| s.max(1))
     }
 }
 
@@ -86,7 +132,14 @@ impl IntoResponse for ProxyError {
             ProxyError::Internal(_) => "internal proxy error".to_string(),
             other => other.to_string(),
         };
-        (status, Json(json!({ "message": message }))).into_response()
+        let mut response = (status, Json(json!({ "message": message }))).into_response();
+        if let Some(secs) = self.retry_after_seconds() {
+            response.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                axum::http::HeaderValue::from(secs),
+            );
+        }
+        response
     }
 }
 
@@ -102,14 +155,21 @@ mod tests {
             ProxyError::Unauthorized,
             ProxyError::TokenExpired("2026-01-01T00:00:00Z".into()),
             ProxyError::Forbidden("nope".into()),
+            ProxyError::IdempotencyMismatch,
             ProxyError::NotAllowed,
             ProxyError::BadRequest("bad".into()),
-            ProxyError::RateLimited,
+            ProxyError::RateLimited {
+                retry_after: std::time::Duration::from_secs(5),
+            },
+            ProxyError::DailyQuotaExceeded {
+                retry_after: std::time::Duration::from_secs(3600),
+            },
             ProxyError::Upstream {
                 status: StatusCode::CONFLICT,
                 message: "conflict".into(),
             },
             ProxyError::UpstreamUnreachable("timed out".into()),
+            ProxyError::PinMismatch,
             ProxyError::Internal(anyhow::anyhow!("config path /etc/secrets")),
         ]
     }
@@ -120,11 +180,14 @@ mod tests {
             (StatusCode::UNAUTHORIZED, "unauthorized"),
             (StatusCode::UNAUTHORIZED, "token_expired"),
             (StatusCode::FORBIDDEN, "forbidden"),
+            (StatusCode::UNPROCESSABLE_ENTITY, "idempotency_mismatch"),
             (StatusCode::FORBIDDEN, "not_allowed"),
             (StatusCode::BAD_REQUEST, "bad_request"),
             (StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
+            (StatusCode::TOO_MANY_REQUESTS, "daily_quota_exceeded"),
             (StatusCode::CONFLICT, "upstream_error"),
             (StatusCode::BAD_GATEWAY, "upstream_unreachable"),
+            (StatusCode::BAD_GATEWAY, "pin_mismatch"),
             (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
         ];
         for (err, (status, kind)) in all_variants().into_iter().zip(expected) {
@@ -157,5 +220,31 @@ mod tests {
     fn an_anyhow_error_converts_into_the_internal_variant() {
         let err: ProxyError = anyhow::anyhow!("boom").into();
         assert_eq!(err.kind(), "internal");
+    }
+
+    #[tokio::test]
+    async fn a_throttled_response_says_when_to_come_back() {
+        let res = ProxyError::RateLimited {
+            retry_after: std::time::Duration::from_millis(2500),
+        }
+        .into_response();
+        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+        // 2.5s rounds *up*: a Retry-After that undershoots teaches clients to
+        // retry into another 429.
+        assert_eq!(res.headers().get("retry-after").unwrap(), "3");
+
+        // Errors without a knowable wait must not grow the header.
+        let res = ProxyError::Unauthorized.into_response();
+        assert!(res.headers().get("retry-after").is_none());
+    }
+
+    #[test]
+    fn the_wait_never_rounds_down_to_an_instant_retry() {
+        let err = ProxyError::RateLimited {
+            retry_after: std::time::Duration::from_millis(1),
+        };
+        assert_eq!(err.retry_after_seconds(), Some(1));
+        assert_eq!(err.retry_after(), Some(std::time::Duration::from_millis(1)));
+        assert_eq!(ProxyError::NotAllowed.retry_after_seconds(), None);
     }
 }

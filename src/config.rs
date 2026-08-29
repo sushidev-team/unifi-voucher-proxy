@@ -1,5 +1,5 @@
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -18,9 +18,21 @@ use crate::secret::Secret;
 pub struct Config {
     #[serde(default)]
     pub server: ServerConfig,
-    pub controller: ControllerConfig,
+    /// The single-controller form. Most deployments have exactly one console,
+    /// and this is the shape every existing config uses.
+    #[serde(default)]
+    pub controller: Option<ControllerConfig>,
+    /// The multi-controller form: several consoles behind one proxy, each with
+    /// its own name that tokens refer to. Mutually exclusive with
+    /// `[controller]`.
+    #[serde(default)]
+    pub controllers: Vec<ControllerConfig>,
     #[serde(default)]
     pub limits: Limits,
+    #[serde(default)]
+    pub attribution: AttributionConfig,
+    #[serde(default)]
+    pub audit: AuditConfig,
     /// Callers allowed through. An empty list is refused at startup — a proxy
     /// that trusts everyone is worse than no proxy.
     #[serde(default)]
@@ -32,6 +44,22 @@ pub struct Config {
 pub struct ServerConfig {
     #[serde(default = "default_bind")]
     pub bind: SocketAddr,
+    /// TLS for the client-facing listener.
+    ///
+    /// Without it the proxy serves plain HTTP and the client tokens travel the
+    /// LAN unencrypted — acceptable behind a TLS-terminating reverse proxy,
+    /// questionable anywhere else. Point these at a PEM certificate chain and
+    /// key to make the listener itself speak HTTPS.
+    #[serde(default)]
+    pub tls: Option<ServerTlsConfig>,
+    /// Origins allowed to call this proxy from a browser, e.g.
+    /// `["https://vouchers.example.com"]`. `["*"]` allows any origin.
+    ///
+    /// Empty (the default) means no CORS headers are sent at all and browser
+    /// cross-origin calls fail — the right default for a security component,
+    /// since most clients are apps, not web pages.
+    #[serde(default)]
+    pub cors_allowed_origins: Vec<String>,
     /// How long an upstream call may take before the proxy gives up.
     #[serde(default = "default_timeout", with = "humantime_serde")]
     pub upstream_timeout: Duration,
@@ -60,14 +88,90 @@ pub struct ServerConfig {
     pub graphql_playground: bool,
 }
 
+/// TLS material for the client-facing listener.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerTlsConfig {
+    /// PEM file with the server certificate, leaf first, chain after.
+    pub cert_file: PathBuf,
+    /// PEM file with the matching private key.
+    pub key_file: PathBuf,
+}
+
+/// Ties created vouchers back to the token that created them.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttributionConfig {
+    /// Prefix every created voucher's name with the creating token's name, so
+    /// `Guest` from `reception-iphone` arrives at the controller as
+    /// `[reception-iphone] Guest`. That makes the console's own voucher list
+    /// answer "who issued this" without consulting the audit log, and is what
+    /// the per-token `revoke_own_only` check reads.
+    #[serde(default)]
+    pub stamp_token_name: bool,
+}
+
+/// Where audit records go, beyond the log stream they always reach.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuditConfig {
+    /// Append every audit record to this file as one JSON object per line.
+    ///
+    /// The log stream still receives everything; this exists because container
+    /// log rotation silently eats the audit trail, and "what did that app do
+    /// months ago" is the question this proxy exists to answer.
+    #[serde(default)]
+    pub file: Option<PathBuf>,
+    /// Rotate the audit file once it exceeds this many bytes.
+    #[serde(default = "default_rotate_max_bytes")]
+    pub rotate_max_bytes: u64,
+    /// How many rotated files to keep (`audit.jsonl.1` … `.N`).
+    #[serde(default = "default_rotate_keep")]
+    pub rotate_keep: u32,
+    /// POST security-relevant audit records to an HTTP endpoint as they happen.
+    #[serde(default)]
+    pub webhook: Option<WebhookConfig>,
+}
+
+/// Push notification for the audit events an operator wants to hear about
+/// rather than grep for.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebhookConfig {
+    /// Where to POST. Each matching record becomes one JSON request body.
+    pub url: String,
+    /// Which outcomes to send. The default is the security-relevant set:
+    /// failed authentication, throttling, quota exhaustion, certificate
+    /// mismatches and unreachable controllers.
+    #[serde(default = "default_webhook_events")]
+    pub events: Vec<String>,
+    /// Ceiling on webhook posts per minute. A flood of failed logins must not
+    /// become a flood of outbound requests; beyond this, records are counted
+    /// as dropped rather than sent.
+    #[serde(default = "default_webhook_rate")]
+    pub max_per_minute: u32,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ControllerConfig {
+    /// Name tokens refer to this controller by. Required in `[[controllers]]`;
+    /// in the single `[controller]` form it defaults to `default`.
+    #[serde(default)]
+    pub name: Option<String>,
     /// Controller root, e.g. `https://192.168.1.1`. Scheme optional.
     pub host: String,
     /// The full-control UniFi Integration API key. This is the value the whole
     /// project exists to keep off end-user devices.
+    #[serde(default)]
     pub api_key: Secret,
+    /// Name of an environment variable to read the key from instead.
+    ///
+    /// `UVP_CONTROLLER__API_KEY` covers the single-controller form, but the
+    /// environment overlay cannot address entries of a list — so each
+    /// `[[controllers]]` entry can name its own variable here.
+    #[serde(default)]
+    pub api_key_env: Option<String>,
     #[serde(default)]
     pub tls: TlsConfig,
 }
@@ -136,6 +240,11 @@ impl ControllerConfig {
     pub fn is_plaintext(&self) -> bool {
         self.host.trim().to_ascii_lowercase().starts_with("http://")
     }
+
+    /// The name tokens and log lines refer to this controller by.
+    pub fn effective_name(&self) -> &str {
+        self.name.as_deref().unwrap_or("default")
+    }
 }
 
 /// Ceilings applied to every request, before any per-token override.
@@ -159,6 +268,14 @@ pub struct Limits {
     /// proxy every client shares one, so let that proxy do this instead.
     #[serde(default = "default_pre_auth_rate_limit")]
     pub rate_limit_per_ip_per_minute: u32,
+    /// Vouchers a token may create per UTC day. `0` disables the quota.
+    ///
+    /// The per-minute rate limit bounds *load*; this bounds *damage*: a
+    /// compromised device that stays under the rate limit can still mint
+    /// vouchers all day, and this is the ceiling that stops it. Counted in
+    /// memory, so a restart or config reload starts the day afresh.
+    #[serde(default)]
+    pub max_vouchers_per_day: u32,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -176,6 +293,23 @@ pub struct TokenConfig {
     pub max_vouchers_per_request: Option<u32>,
     pub max_validity_minutes: Option<u64>,
     pub rate_limit_per_minute: Option<u32>,
+    pub max_vouchers_per_day: Option<u32>,
+
+    /// Which controller this token talks to, by name.
+    ///
+    /// Optional with a single controller; required — and checked at load — as
+    /// soon as `[[controllers]]` lists more than one, because defaulting would
+    /// silently point a token at a console it was never meant for.
+    #[serde(default)]
+    pub controller: Option<String>,
+
+    /// Restrict this token to revoking only vouchers it created itself.
+    ///
+    /// Enforced through the attribution stamp, so it requires
+    /// `attribution.stamp_token_name = true`: before a delete goes upstream the
+    /// voucher is fetched and its name must carry this token's stamp.
+    #[serde(default)]
+    pub revoke_own_only: bool,
 
     /// When this token stops working, as an RFC-3339 timestamp
     /// (`2027-03-01T00:00:00Z`). Absent means it never expires.
@@ -264,6 +398,17 @@ impl TokenConfig {
             (None, g) => g,
         }
     }
+
+    /// Effective daily voucher ceiling, `0` meaning unlimited. Same shape as
+    /// the rate limit: a token may set its own when the global is off, and may
+    /// tighten but never widen one that is on.
+    pub fn effective_max_vouchers_per_day(&self, global: &Limits) -> u32 {
+        match (self.max_vouchers_per_day, global.max_vouchers_per_day) {
+            (Some(t), 0) => t,
+            (Some(t), g) => t.min(g),
+            (None, g) => g,
+        }
+    }
 }
 
 fn default_bind() -> SocketAddr {
@@ -290,6 +435,33 @@ fn default_pre_auth_rate_limit() -> u32 {
 fn default_rate_limit() -> u32 {
     60
 }
+fn default_rotate_max_bytes() -> u64 {
+    32 * 1024 * 1024
+}
+fn default_rotate_keep() -> u32 {
+    3
+}
+/// The outcomes an operator wants pushed rather than grepped for: failed
+/// authentication, throttling, quota exhaustion, and a controller that is
+/// unreachable or — worst of all — presenting the wrong certificate.
+fn default_webhook_events() -> Vec<String> {
+    [
+        "unknown_token",
+        "token_expired",
+        "ip_rate_limited",
+        "rate_limited",
+        "daily_quota_exceeded",
+        "forbidden",
+        "pin_mismatch",
+        "upstream_unreachable",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+}
+fn default_webhook_rate() -> u32 {
+    30
+}
 fn default_sites() -> Vec<String> {
     vec!["*".to_string()]
 }
@@ -302,10 +474,25 @@ fn default_scopes() -> Vec<Scope> {
     ]
 }
 
+/// Matches the serde field defaults — a hand-built `AuditConfig::default()`
+/// must behave like an absent `[audit]` section, not like one full of zeroes.
+impl Default for AuditConfig {
+    fn default() -> Self {
+        Self {
+            file: None,
+            rotate_max_bytes: default_rotate_max_bytes(),
+            rotate_keep: default_rotate_keep(),
+            webhook: None,
+        }
+    }
+}
+
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             bind: default_bind(),
+            tls: None,
+            cors_allowed_origins: Vec::new(),
             upstream_timeout: default_timeout(),
             max_body_bytes: default_body_limit(),
             metrics_bind: None,
@@ -321,6 +508,7 @@ impl Default for Limits {
             max_validity_minutes: default_max_validity(),
             rate_limit_per_minute: default_rate_limit(),
             rate_limit_per_ip_per_minute: default_pre_auth_rate_limit(),
+            max_vouchers_per_day: 0,
         }
     }
 }
@@ -336,7 +524,7 @@ impl Config {
             }
             figment = figment.merge(Toml::file(p));
         }
-        let config: Config = figment
+        let mut config: Config = figment
             // UVP_LOG and UVP_LOG_FORMAT steer tracing, not this struct, and
             // `deny_unknown_fields` would otherwise refuse to start with them set.
             .merge(
@@ -346,14 +534,78 @@ impl Config {
             )
             .extract()
             .context("invalid configuration")?;
+        config.resolve_key_env()?;
         config.validate()?;
         Ok(config)
     }
 
-    fn validate(&self) -> Result<()> {
-        if self.controller.api_key.is_empty() {
-            bail!("controller.api_key is empty — set it in the config file or via UVP_CONTROLLER__API_KEY");
+    /// Every configured controller, in a stable order: the single `[controller]`
+    /// if present, then the `[[controllers]]` list. Validation guarantees a
+    /// loaded config populates exactly one of the two.
+    pub fn controller_list(&self) -> Vec<&ControllerConfig> {
+        self.controller
+            .iter()
+            .chain(self.controllers.iter())
+            .collect()
+    }
+
+    /// The controller a token without an explicit `controller` field talks to.
+    pub fn default_controller_name(&self) -> &str {
+        self.controller_list()
+            .first()
+            .map_or("default", |c| c.effective_name())
+    }
+
+    /// Fills `api_key` from `api_key_env` where configured. The environment
+    /// overlay cannot address entries of the `[[controllers]]` list, so this is
+    /// how a multi-controller setup keeps its keys out of the file.
+    fn resolve_key_env(&mut self) -> Result<()> {
+        for c in self
+            .controller
+            .iter_mut()
+            .chain(self.controllers.iter_mut())
+        {
+            if let Some(var) = &c.api_key_env {
+                let value = std::env::var(var).with_context(|| {
+                    format!(
+                        "controller '{}': api_key_env names {var}, but it is not set",
+                        c.name.as_deref().unwrap_or("default")
+                    )
+                })?;
+                c.api_key = Secret::new(value);
+            }
         }
+        Ok(())
+    }
+
+    fn validate(&self) -> Result<()> {
+        match (&self.controller, self.controllers.is_empty()) {
+            (Some(_), false) => {
+                bail!("set either [controller] or [[controllers]], not both — move the single controller into the list and give it a name")
+            }
+            (None, true) => {
+                bail!("no controller configured — add a [controller] section (or [[controllers]] entries)")
+            }
+            _ => {}
+        }
+
+        let controllers = self.controller_list();
+        let multi = controllers.len() > 1;
+        let mut names = std::collections::HashSet::new();
+        for c in &controllers {
+            let name = c.effective_name();
+            if self.controller.is_none() && c.name.as_deref().is_none_or(|n| n.trim().is_empty()) {
+                bail!("every [[controllers]] entry needs a name — it is how tokens refer to it");
+            }
+            if !names.insert(name.to_string()) {
+                bail!("two controllers are both named '{name}' — names must be unique");
+            }
+            if c.api_key.is_empty() {
+                bail!("controller '{name}': api_key is empty — set it in the config file, via UVP_CONTROLLER__API_KEY, or point api_key_env at a variable");
+            }
+            Self::validate_controller_tls(c)?;
+        }
+
         if self.tokens.is_empty() {
             bail!("no tokens configured — the proxy would reject every request; add at least one [[tokens]] entry (generate one with `unifi-voucher-proxy hash-token`)");
         }
@@ -370,31 +622,106 @@ impl Config {
             if t.scopes.is_empty() {
                 bail!("token '{}' has no scopes and could do nothing", t.name);
             }
+            match &t.controller {
+                Some(named) if !names.contains(named.as_str()) => {
+                    bail!(
+                        "token '{}' names controller '{named}', which is not configured",
+                        t.name
+                    );
+                }
+                None if multi => {
+                    bail!(
+                        "token '{}' does not say which controller it talks to — with more than one configured, every token must name one",
+                        t.name
+                    );
+                }
+                _ => {}
+            }
+            if t.revoke_own_only && !self.attribution.stamp_token_name {
+                bail!(
+                    "token '{}' sets revoke_own_only, which reads the attribution stamp — set attribution.stamp_token_name = true as well",
+                    t.name
+                );
+            }
+            // The stamp is parsed back out of voucher names by prefix, so a
+            // bracket inside a token name would make one token's stamp look
+            // like part of another's.
+            if self.attribution.stamp_token_name && t.name.contains(['[', ']']) {
+                bail!(
+                    "token '{}' contains brackets, which the attribution stamp uses as delimiters — rename it",
+                    t.name
+                );
+            }
         }
-        let tls = &self.controller.tls;
+
+        self.validate_server()?;
+        self.validate_audit()?;
+        Ok(())
+    }
+
+    fn validate_controller_tls(c: &ControllerConfig) -> Result<()> {
+        let name = c.effective_name();
+        let tls = &c.tls;
         if tls.insecure_skip_verify && tls.fingerprint_sha256.is_some() {
-            bail!(
-                "controller.tls: set either fingerprint_sha256 or insecure_skip_verify, not both"
-            );
+            bail!("controller '{name}': set either fingerprint_sha256 or insecure_skip_verify, not both");
         }
         // A plaintext controller URL puts the full-control API key on the wire
         // in the clear, which is precisely what this proxy exists to prevent.
         // Refused unless the operator says otherwise in so many words.
-        if self.controller.is_plaintext() && !tls.allow_plaintext {
+        if c.is_plaintext() && !tls.allow_plaintext {
             bail!(
-                "controller.host is {} — the API key would travel unencrypted. Use https://, or set controller.tls.allow_plaintext = true if a TLS-terminating sidecar on this host is doing the encryption",
-                self.controller.host.trim()
+                "controller '{name}' host is {} — the API key would travel unencrypted. Use https://, or set tls.allow_plaintext = true if a TLS-terminating sidecar on this host is doing the encryption",
+                c.host.trim()
             );
         }
         // An empty pin is not a pin. `serve` catches this when it builds the
         // TLS config; catching it here means `check-config` agrees.
         if let Some(fps) = &tls.fingerprint_sha256 {
             if fps.is_empty() {
-                bail!("controller.tls.fingerprint_sha256 is an empty list — remove the key to fall back to WebPKI verification, or put a fingerprint in it");
+                bail!("controller '{name}': fingerprint_sha256 is an empty list — remove the key to fall back to WebPKI verification, or put a fingerprint in it");
             }
             for fp in fps {
-                crate::tls::normalize_fingerprint(fp)
-                    .context("controller.tls.fingerprint_sha256 is not usable")?;
+                crate::tls::normalize_fingerprint(fp).with_context(|| {
+                    format!("controller '{name}': fingerprint_sha256 is not usable")
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_server(&self) -> Result<()> {
+        if let Some(tls) = &self.server.tls {
+            for (what, path) in [("cert_file", &tls.cert_file), ("key_file", &tls.key_file)] {
+                if !path.is_file() {
+                    bail!(
+                        "server.tls.{what} does not exist or is not a file: {}",
+                        path.display()
+                    );
+                }
+            }
+        }
+        let origins = &self.server.cors_allowed_origins;
+        if origins.iter().any(|o| o == "*") && origins.len() > 1 {
+            bail!("server.cors_allowed_origins mixes \"*\" with specific origins — use one or the other");
+        }
+        for o in origins {
+            if o != "*" && !o.starts_with("https://") && !o.starts_with("http://") {
+                bail!("server.cors_allowed_origins entry '{o}' is not an origin — it must start with http:// or https://");
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_audit(&self) -> Result<()> {
+        if self.audit.file.is_some() && self.audit.rotate_max_bytes < 4096 {
+            bail!("audit.rotate_max_bytes is below 4096 — rotation that aggressive would spend its time renaming files");
+        }
+        if let Some(hook) = &self.audit.webhook {
+            if !hook.url.starts_with("https://") && !hook.url.starts_with("http://") {
+                bail!("audit.webhook.url must be an http(s) URL");
+            }
+            if hook.events.is_empty() {
+                bail!("audit.webhook.events is empty — remove the key to get the default set, or list the outcomes to send");
             }
         }
         Ok(())

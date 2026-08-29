@@ -206,6 +206,36 @@ pub fn client_config(cfg: &TlsConfig) -> Result<ClientConfig> {
     Ok(builder.with_root_certificates(roots).with_no_client_auth())
 }
 
+/// Builds the rustls config for the proxy's own client-facing listener.
+///
+/// PEM in, `ServerConfig` out. Errors name the file they came from, because
+/// "invalid certificate" without a path is a support ticket.
+pub fn server_config(
+    cert_file: &std::path::Path,
+    key_file: &std::path::Path,
+) -> Result<rustls::ServerConfig> {
+    use rustls::pki_types::pem::PemObject;
+
+    let certs = CertificateDer::pem_file_iter(cert_file)
+        .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+        .map_err(|e| anyhow!("server.tls.cert_file {}: {e}", cert_file.display()))?;
+    if certs.is_empty() {
+        return Err(anyhow!(
+            "server.tls.cert_file {} holds no certificates",
+            cert_file.display()
+        ));
+    }
+    let key = rustls::pki_types::PrivateKeyDer::from_pem_file(key_file)
+        .map_err(|e| anyhow!("server.tls.key_file {}: {e}", key_file.display()))?;
+
+    rustls::ServerConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .context("failed to select TLS protocol versions")?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .context("server.tls: the certificate and key do not form a usable pair")
+}
+
 /// Opens a throwaway TLS connection and returns the leaf fingerprint. Powers
 /// `unifi-voucher-proxy fetch-fingerprint`, so nobody has to hand-drive openssl.
 pub async fn probe_fingerprint(url: &str, timeout: std::time::Duration) -> Result<String> {

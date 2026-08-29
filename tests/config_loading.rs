@@ -53,8 +53,11 @@ fn load(contents: &str) -> anyhow::Result<Config> {
 #[test]
 fn a_minimal_config_loads_with_sensible_defaults() {
     let cfg = load(&minimal()).unwrap();
-    assert_eq!(cfg.controller.host, "192.168.1.1");
-    assert_eq!(cfg.controller.api_key.expose(), "real-key");
+    assert_eq!(cfg.controller.as_ref().unwrap().host, "192.168.1.1");
+    assert_eq!(
+        cfg.controller.as_ref().unwrap().api_key.expose(),
+        "real-key"
+    );
     assert_eq!(cfg.server.bind.to_string(), "0.0.0.0:8080");
     assert_eq!(cfg.server.max_body_bytes, 65536);
     assert!(!cfg.server.graphql_playground);
@@ -109,7 +112,14 @@ rate_limit_per_minute = 5
     assert_eq!(cfg.server.upstream_timeout.as_secs(), 30);
     assert!(cfg.server.graphql_playground);
     // A bare string still deserialises into the one-element list.
-    let pins = cfg.controller.tls.fingerprint_sha256.unwrap();
+    let pins = cfg
+        .controller
+        .as_ref()
+        .unwrap()
+        .tls
+        .fingerprint_sha256
+        .clone()
+        .unwrap();
     assert_eq!(pins.len(), 1);
     assert_eq!(pins[0].len(), 64);
 
@@ -144,7 +154,10 @@ hash = "{VALID_HASH}"
     std::env::remove_var("UVP_CONTROLLER__API_KEY");
     std::env::remove_var("UVP_SERVER__BIND");
 
-    assert_eq!(cfg.controller.api_key.expose(), "from-the-environment");
+    assert_eq!(
+        cfg.controller.as_ref().unwrap().api_key.expose(),
+        "from-the-environment"
+    );
     // ...and the environment also wins over what the file did say.
     assert_eq!(cfg.server.bind.to_string(), "127.0.0.1:7777");
 }
@@ -415,8 +428,8 @@ hash = "{VALID_HASH}"
 "#
     ));
     let cfg = Config::load(Some(&path)).unwrap();
-    assert!(cfg.controller.is_plaintext());
-    assert!(cfg.controller.tls.allow_plaintext);
+    assert!(cfg.controller.as_ref().unwrap().is_plaintext());
+    assert!(cfg.controller.as_ref().unwrap().tls.allow_plaintext);
 }
 
 #[test]
@@ -434,7 +447,7 @@ hash = "{VALID_HASH}"
 "#
     ));
     let cfg = Config::load(Some(&path)).unwrap();
-    assert!(!cfg.controller.is_plaintext());
+    assert!(!cfg.controller.as_ref().unwrap().is_plaintext());
 }
 
 #[test]
@@ -592,6 +605,7 @@ hash = "{VALID_HASH}"
         Config::load(Some(&single))
             .unwrap()
             .controller
+            .unwrap()
             .tls
             .fingerprint_sha256
             .unwrap(),
@@ -601,6 +615,7 @@ hash = "{VALID_HASH}"
         Config::load(Some(&many))
             .unwrap()
             .controller
+            .unwrap()
             .tls
             .fingerprint_sha256
             .unwrap(),
@@ -673,10 +688,22 @@ hash = "{VALID_HASH}"
 "#
     ));
     let cfg = Config::load(Some(&path)).unwrap();
-    assert!(cfg.controller.tls.silence_insecure_warning);
+    assert!(
+        cfg.controller
+            .as_ref()
+            .unwrap()
+            .tls
+            .silence_insecure_warning
+    );
     // The point of the flag is that it touches the log and nothing else.
-    assert!(cfg.controller.tls.insecure_skip_verify);
-    assert!(cfg.controller.tls.fingerprint_sha256.is_none());
+    assert!(cfg.controller.as_ref().unwrap().tls.insecure_skip_verify);
+    assert!(cfg
+        .controller
+        .as_ref()
+        .unwrap()
+        .tls
+        .fingerprint_sha256
+        .is_none());
 }
 
 #[test]
@@ -697,7 +724,492 @@ hash = "{VALID_HASH}"
         !Config::load(Some(&path))
             .unwrap()
             .controller
+            .unwrap()
             .tls
             .silence_insecure_warning
     );
+}
+
+// --- more than one controller ------------------------------------------------
+
+#[test]
+fn the_multi_controller_form_loads_and_names_route_tokens() {
+    let cfg = load(&format!(
+        r#"
+[[controllers]]
+name = "hq"
+host = "10.0.0.1"
+api_key = "key-hq"
+
+[[controllers]]
+name = "branch"
+host = "10.0.0.2"
+api_key = "key-branch"
+
+[[tokens]]
+name = "hq-ipad"
+hash = "{VALID_HASH}"
+controller = "hq"
+
+[[tokens]]
+name = "branch-ipad"
+hash = "{VALID_HASH}"
+controller = "branch"
+"#
+    ))
+    .unwrap();
+
+    let list = cfg.controller_list();
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0].effective_name(), "hq");
+    assert_eq!(list[1].effective_name(), "branch");
+    assert_eq!(cfg.default_controller_name(), "hq");
+    assert_eq!(cfg.tokens[0].controller.as_deref(), Some("hq"));
+}
+
+#[test]
+fn both_controller_forms_at_once_are_refused() {
+    let err = load(&format!(
+        r#"
+[controller]
+host = "10.0.0.1"
+api_key = "k"
+
+[[controllers]]
+name = "hq"
+host = "10.0.0.2"
+api_key = "k"
+
+[[tokens]]
+name = "phone"
+hash = "{VALID_HASH}"
+"#
+    ))
+    .unwrap_err();
+    assert!(err.to_string().contains("not both"), "{err}");
+}
+
+#[test]
+fn a_config_without_any_controller_is_refused() {
+    let err = load(&format!(
+        r#"
+[[tokens]]
+name = "phone"
+hash = "{VALID_HASH}"
+"#
+    ))
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("no controller configured"),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_nameless_controllers_entry_is_refused() {
+    let err = load(&format!(
+        r#"
+[[controllers]]
+host = "10.0.0.1"
+api_key = "k"
+
+[[tokens]]
+name = "phone"
+hash = "{VALID_HASH}"
+"#
+    ))
+    .unwrap_err();
+    assert!(err.to_string().contains("needs a name"), "{err}");
+}
+
+#[test]
+fn duplicate_controller_names_are_refused() {
+    let err = load(&format!(
+        r#"
+[[controllers]]
+name = "hq"
+host = "10.0.0.1"
+api_key = "k"
+
+[[controllers]]
+name = "hq"
+host = "10.0.0.2"
+api_key = "k"
+
+[[tokens]]
+name = "phone"
+hash = "{VALID_HASH}"
+controller = "hq"
+"#
+    ))
+    .unwrap_err();
+    assert!(err.to_string().contains("must be unique"), "{err}");
+}
+
+#[test]
+fn a_token_naming_an_unknown_controller_is_refused() {
+    let err = load(&format!(
+        r#"
+[controller]
+host = "10.0.0.1"
+api_key = "k"
+
+[[tokens]]
+name = "phone"
+hash = "{VALID_HASH}"
+controller = "somewhere-else"
+"#
+    ))
+    .unwrap_err();
+    assert!(err.to_string().contains("not configured"), "{err}");
+}
+
+#[test]
+fn with_several_controllers_every_token_must_pick_one() {
+    // Defaulting silently would point a token at a console it was never meant
+    // for, so the ambiguity is a load error rather than a guess.
+    let err = load(&format!(
+        r#"
+[[controllers]]
+name = "hq"
+host = "10.0.0.1"
+api_key = "k"
+
+[[controllers]]
+name = "branch"
+host = "10.0.0.2"
+api_key = "k"
+
+[[tokens]]
+name = "phone"
+hash = "{VALID_HASH}"
+"#
+    ))
+    .unwrap_err();
+    assert!(err.to_string().contains("must name one"), "{err}");
+}
+
+#[test]
+fn a_single_controller_token_may_name_it_explicitly() {
+    let cfg = load(&format!(
+        r#"
+[controller]
+name = "console"
+host = "10.0.0.1"
+api_key = "k"
+
+[[tokens]]
+name = "phone"
+hash = "{VALID_HASH}"
+controller = "console"
+"#
+    ))
+    .unwrap();
+    assert_eq!(cfg.default_controller_name(), "console");
+}
+
+#[test]
+fn api_key_env_reads_the_named_variable() {
+    let _guard = env_lock();
+    std::env::set_var("TEST_BRANCH_KEY_FOR_PROXY", "branch-secret");
+    let (_dir, path) = write(&format!(
+        r#"
+[[controllers]]
+name = "branch"
+host = "10.0.0.2"
+api_key_env = "TEST_BRANCH_KEY_FOR_PROXY"
+
+[[tokens]]
+name = "phone"
+hash = "{VALID_HASH}"
+controller = "branch"
+"#
+    ));
+    let cfg = Config::load(Some(&path));
+    std::env::remove_var("TEST_BRANCH_KEY_FOR_PROXY");
+    let cfg = cfg.unwrap();
+    assert_eq!(cfg.controllers[0].api_key.expose(), "branch-secret");
+}
+
+#[test]
+fn a_missing_api_key_env_variable_is_a_load_error() {
+    let err = load(&format!(
+        r#"
+[[controllers]]
+name = "branch"
+host = "10.0.0.2"
+api_key_env = "TEST_KEY_THAT_DOES_NOT_EXIST"
+
+[[tokens]]
+name = "phone"
+hash = "{VALID_HASH}"
+controller = "branch"
+"#
+    ))
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("TEST_KEY_THAT_DOES_NOT_EXIST"),
+        "{err:#}"
+    );
+}
+
+// --- attribution, audit, server extras ---------------------------------------
+
+#[test]
+fn revoke_own_only_requires_the_attribution_stamp() {
+    let err = load(&format!(
+        r#"
+[controller]
+host = "10.0.0.1"
+api_key = "k"
+
+[[tokens]]
+name = "phone"
+hash = "{VALID_HASH}"
+revoke_own_only = true
+"#
+    ))
+    .unwrap_err();
+    assert!(err.to_string().contains("stamp_token_name"), "{err}");
+}
+
+#[test]
+fn with_stamping_on_a_bracketed_token_name_is_refused() {
+    // The stamp is parsed back out of voucher names by prefix; a bracket in a
+    // token name would let one token's stamp read as part of another's.
+    let err = load(&format!(
+        r#"
+[attribution]
+stamp_token_name = true
+
+[controller]
+host = "10.0.0.1"
+api_key = "k"
+
+[[tokens]]
+name = "phone[1]"
+hash = "{VALID_HASH}"
+"#
+    ))
+    .unwrap_err();
+    assert!(err.to_string().contains("brackets"), "{err}");
+
+    // The same name is fine while stamping is off.
+    assert!(load(&format!(
+        r#"
+[controller]
+host = "10.0.0.1"
+api_key = "k"
+
+[[tokens]]
+name = "phone[1]"
+hash = "{VALID_HASH}"
+"#
+    ))
+    .is_ok());
+}
+
+#[test]
+fn a_too_aggressive_audit_rotation_is_refused() {
+    let err = load(&format!(
+        r#"
+[audit]
+file = "/tmp/audit.jsonl"
+rotate_max_bytes = 100
+
+[controller]
+host = "10.0.0.1"
+api_key = "k"
+
+[[tokens]]
+name = "phone"
+hash = "{VALID_HASH}"
+"#
+    ))
+    .unwrap_err();
+    assert!(err.to_string().contains("rotate_max_bytes"), "{err}");
+}
+
+#[test]
+fn a_webhook_needs_an_http_url_and_a_non_empty_event_list() {
+    let err = load(&format!(
+        r#"
+[audit.webhook]
+url = "ftp://files.example/audit"
+
+[controller]
+host = "10.0.0.1"
+api_key = "k"
+
+[[tokens]]
+name = "phone"
+hash = "{VALID_HASH}"
+"#
+    ))
+    .unwrap_err();
+    assert!(err.to_string().contains("http(s)"), "{err}");
+
+    let err = load(&format!(
+        r#"
+[audit.webhook]
+url = "https://hooks.example/uvp"
+events = []
+
+[controller]
+host = "10.0.0.1"
+api_key = "k"
+
+[[tokens]]
+name = "phone"
+hash = "{VALID_HASH}"
+"#
+    ))
+    .unwrap_err();
+    assert!(err.to_string().contains("events"), "{err}");
+}
+
+#[test]
+fn a_valid_webhook_config_loads_with_the_documented_default_events() {
+    let cfg = load(&format!(
+        r#"
+[audit.webhook]
+url = "https://hooks.example/uvp"
+
+[controller]
+host = "10.0.0.1"
+api_key = "k"
+
+[[tokens]]
+name = "phone"
+hash = "{VALID_HASH}"
+"#
+    ))
+    .unwrap();
+    let hook = cfg.audit.webhook.unwrap();
+    assert_eq!(hook.max_per_minute, 30);
+    assert!(hook.events.iter().any(|e| e == "pin_mismatch"));
+    assert!(hook.events.iter().any(|e| e == "unknown_token"));
+    assert_eq!(cfg.audit.rotate_max_bytes, 32 * 1024 * 1024);
+    assert_eq!(cfg.audit.rotate_keep, 3);
+}
+
+#[test]
+fn server_tls_files_must_exist_at_load_time() {
+    // `serve` would fail when it builds the listener; failing at load means
+    // check-config agrees with serve.
+    let err = load(&format!(
+        r#"
+[server.tls]
+cert_file = "/nonexistent/cert.pem"
+key_file = "/nonexistent/key.pem"
+
+[controller]
+host = "10.0.0.1"
+api_key = "k"
+
+[[tokens]]
+name = "phone"
+hash = "{VALID_HASH}"
+"#
+    ))
+    .unwrap_err();
+    assert!(err.to_string().contains("cert_file"), "{err}");
+}
+
+#[test]
+fn cors_origins_are_validated_as_origins() {
+    let err = load(&format!(
+        r#"
+[server]
+cors_allowed_origins = ["vouchers.example"]
+
+[controller]
+host = "10.0.0.1"
+api_key = "k"
+
+[[tokens]]
+name = "phone"
+hash = "{VALID_HASH}"
+"#
+    ))
+    .unwrap_err();
+    assert!(err.to_string().contains("http://"), "{err}");
+
+    let err = load(&format!(
+        r#"
+[server]
+cors_allowed_origins = ["*", "https://vouchers.example"]
+
+[controller]
+host = "10.0.0.1"
+api_key = "k"
+
+[[tokens]]
+name = "phone"
+hash = "{VALID_HASH}"
+"#
+    ))
+    .unwrap_err();
+    assert!(err.to_string().contains("mixes"), "{err}");
+}
+
+#[test]
+fn the_daily_quota_tightens_like_the_rate_limit() {
+    let cfg = load(&format!(
+        r#"
+[controller]
+host = "10.0.0.1"
+api_key = "k"
+
+[limits]
+max_vouchers_per_day = 100
+
+[[tokens]]
+name = "tight"
+hash = "{VALID_HASH}"
+max_vouchers_per_day = 10
+
+[[tokens]]
+name = "greedy"
+hash = "{VALID_HASH}"
+max_vouchers_per_day = 5000
+
+[[tokens]]
+name = "solo"
+hash = "{VALID_HASH}"
+"#
+    ))
+    .unwrap();
+    assert_eq!(
+        cfg.tokens[0].effective_max_vouchers_per_day(&cfg.limits),
+        10
+    );
+    assert_eq!(
+        cfg.tokens[1].effective_max_vouchers_per_day(&cfg.limits),
+        100
+    );
+    assert_eq!(
+        cfg.tokens[2].effective_max_vouchers_per_day(&cfg.limits),
+        100
+    );
+
+    // With the global off, a token may still set its own.
+    let cfg = load(&format!(
+        r#"
+[controller]
+host = "10.0.0.1"
+api_key = "k"
+
+[[tokens]]
+name = "self-capped"
+hash = "{VALID_HASH}"
+max_vouchers_per_day = 25
+"#
+    ))
+    .unwrap();
+    assert_eq!(
+        cfg.tokens[0].effective_max_vouchers_per_day(&cfg.limits),
+        25
+    );
+    assert_eq!(cfg.limits.max_vouchers_per_day, 0);
 }

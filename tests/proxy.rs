@@ -30,6 +30,14 @@ struct Harness {
 
 /// Builds a proxy wired to a stub controller. `tokens` describes the callers.
 async fn harness(build: impl FnOnce(&mut TokenConfig)) -> Harness {
+    harness_with(build, |_| {}).await
+}
+
+/// As [`harness`], with a second hook for config beyond the token entry.
+async fn harness_with(
+    build: impl FnOnce(&mut TokenConfig),
+    build_cfg: impl FnOnce(&mut Config),
+) -> Harness {
     let upstream = MockServer::start().await;
     let (token, hash) = auth::generate_token().unwrap();
 
@@ -46,28 +54,38 @@ async fn harness(build: impl FnOnce(&mut TokenConfig)) -> Harness {
         max_vouchers_per_request: None,
         max_validity_minutes: None,
         rate_limit_per_minute: Some(0),
+        max_vouchers_per_day: None,
+        controller: None,
+        revoke_own_only: false,
         expires_at: None,
     };
     build(&mut token_cfg);
 
-    let cfg = Config {
+    let mut cfg = Config {
         server: ServerConfig::default(),
-        controller: ControllerConfig {
+        controller: Some(ControllerConfig {
+            name: None,
             host: upstream.uri(),
             api_key: Secret::new(UPSTREAM_KEY),
+            api_key_env: None,
             tls: TlsConfig::default(),
-        },
+        }),
+        controllers: Vec::new(),
         limits: Limits {
             max_vouchers_per_request: 10,
             max_validity_minutes: 1440,
             rate_limit_per_minute: 0,
             rate_limit_per_ip_per_minute: 0,
+            max_vouchers_per_day: 0,
         },
+        attribution: Default::default(),
+        audit: Default::default(),
         tokens: vec![token_cfg],
     };
+    build_cfg(&mut cfg);
 
     let state = AppState::new(&cfg).unwrap();
-    let app = routes::router(state.clone(), cfg.server.max_body_bytes);
+    let app = routes::router_with(state.clone(), &cfg.server);
     Harness {
         server: TestServer::new(app).unwrap(),
         token,
@@ -371,6 +389,16 @@ async fn stops_a_token_that_exceeds_its_quota() {
         .add_header("x-api-key", &h.token)
         .await;
     assert_eq!(blocked.status_code(), 429);
+
+    // The refusal names its own end, so a client can pace itself rather than
+    // hammer the port until the window rolls over.
+    let retry_after: u64 = blocked
+        .header("retry-after")
+        .to_str()
+        .unwrap()
+        .parse()
+        .expect("Retry-After must be whole seconds");
+    assert!((1..=60).contains(&retry_after), "{retry_after}");
 }
 
 // --- upstream behaviour ----------------------------------------------------
@@ -475,17 +503,23 @@ async fn ip_limited_harness(per_ip: u32) -> TestServer {
 
     let cfg = Config {
         server: ServerConfig::default(),
-        controller: ControllerConfig {
+        controller: Some(ControllerConfig {
+            name: None,
             host: upstream.uri(),
             api_key: Secret::new(UPSTREAM_KEY),
+            api_key_env: None,
             tls: TlsConfig::default(),
-        },
+        }),
+        controllers: Vec::new(),
         limits: Limits {
             max_vouchers_per_request: 10,
             max_validity_minutes: 1440,
             rate_limit_per_minute: 0,
             rate_limit_per_ip_per_minute: per_ip,
+            max_vouchers_per_day: 0,
         },
+        attribution: Default::default(),
+        audit: Default::default(),
         tokens: vec![TokenConfig {
             name: "test-client".into(),
             hash,
@@ -494,6 +528,9 @@ async fn ip_limited_harness(per_ip: u32) -> TestServer {
             max_vouchers_per_request: None,
             max_validity_minutes: None,
             rate_limit_per_minute: Some(0),
+            max_vouchers_per_day: None,
+            controller: None,
+            revoke_own_only: false,
             expires_at: None,
         }],
     };
@@ -895,4 +932,685 @@ async fn a_policy_refusal_leaves_an_audit_record() {
         body.contains(r#"action="vouchers:create",outcome="forbidden""#),
         "{body}"
     );
+}
+
+// --- more than one controller ------------------------------------------------
+
+/// Two consoles, two tokens, one proxy: each token's traffic must reach its own
+/// controller and carry that controller's key — never the other one's.
+#[tokio::test]
+async fn a_token_talks_only_to_the_controller_it_names() {
+    let hq = MockServer::start().await;
+    let branch = MockServer::start().await;
+    let (hq_token, hq_hash) = auth::generate_token().unwrap();
+    let (branch_token, branch_hash) = auth::generate_token().unwrap();
+
+    let base_token = |name: &str, hash: String, controller: &str| TokenConfig {
+        name: name.into(),
+        hash,
+        sites: vec!["*".into()],
+        scopes: vec![Scope::SitesRead],
+        max_vouchers_per_request: None,
+        max_validity_minutes: None,
+        rate_limit_per_minute: Some(0),
+        max_vouchers_per_day: None,
+        controller: Some(controller.into()),
+        revoke_own_only: false,
+        expires_at: None,
+    };
+    let controller = |name: &str, host: String, key: &str| ControllerConfig {
+        name: Some(name.into()),
+        host,
+        api_key: Secret::new(key),
+        api_key_env: None,
+        tls: TlsConfig::default(),
+    };
+
+    let cfg = Config {
+        server: ServerConfig::default(),
+        controller: None,
+        controllers: vec![
+            controller("hq", hq.uri(), "hq-key"),
+            controller("branch", branch.uri(), "branch-key"),
+        ],
+        limits: Limits {
+            rate_limit_per_minute: 0,
+            rate_limit_per_ip_per_minute: 0,
+            ..Limits::default()
+        },
+        attribution: Default::default(),
+        audit: Default::default(),
+        tokens: vec![
+            base_token("hq-ipad", hq_hash, "hq"),
+            base_token("branch-ipad", branch_hash, "branch"),
+        ],
+    };
+    let state = AppState::new(&cfg).unwrap();
+    let server = TestServer::new(routes::router(state, cfg.server.max_body_bytes)).unwrap();
+
+    Mock::given(method("GET"))
+        .and(path(format!("{API}/sites")))
+        .and(header("x-api-key", "hq-key"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{"id": "hq-site", "name": "HQ"}]
+        })))
+        .mount(&hq)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{API}/sites")))
+        .and(header("x-api-key", "branch-key"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{"id": "branch-site", "name": "Branch"}]
+        })))
+        .mount(&branch)
+        .await;
+
+    let res = server
+        .get(&format!("{API}/sites"))
+        .add_header("x-api-key", &branch_token)
+        .await;
+    res.assert_status_ok();
+    assert_eq!(res.json::<Value>()["data"][0]["id"], "branch-site");
+    assert!(
+        hq.received_requests().await.unwrap().is_empty(),
+        "the branch token must not generate traffic to the HQ console"
+    );
+
+    let res = server
+        .get(&format!("{API}/sites"))
+        .add_header("x-api-key", &hq_token)
+        .await;
+    res.assert_status_ok();
+    assert_eq!(res.json::<Value>()["data"][0]["id"], "hq-site");
+
+    // /proxy/info tells each client which console it is wired to.
+    let res = server
+        .get("/proxy/info")
+        .add_header("x-api-key", &hq_token)
+        .await;
+    assert_eq!(res.json::<Value>()["controller"], "hq");
+}
+
+// --- the daily voucher budget ------------------------------------------------
+
+#[tokio::test]
+async fn the_daily_quota_stops_creation_where_the_rate_limit_would_not() {
+    let h = harness(|t| t.max_vouchers_per_day = Some(3)).await;
+    Mock::given(method("POST"))
+        .and(path(format!("{API}/sites/default/hotspot/vouchers")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"vouchers": [{"id": "v1"}]})))
+        .mount(&h.upstream)
+        .await;
+
+    let create = |count: u32| {
+        h.server
+            .post(&format!("{API}/sites/default/hotspot/vouchers"))
+            .add_header("x-api-key", &h.token)
+            .json(&json!({"name": "Guest", "count": count, "timeLimitMinutes": 60}))
+    };
+
+    create(2).await.assert_status_ok();
+
+    // 2 + 2 would cross 3: refused wholesale, and the refusal is a 429 that
+    // says when the budget returns — at most the rest of the UTC day.
+    let blocked = create(2).await;
+    assert_eq!(blocked.status_code(), 429);
+    assert!(
+        blocked.text().contains("daily voucher quota"),
+        "{}",
+        blocked.text()
+    );
+    let retry_after: u64 = blocked
+        .header("retry-after")
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((1..=86_400).contains(&retry_after), "{retry_after}");
+
+    // The refused request consumed nothing: one voucher still fits.
+    create(1).await.assert_status_ok();
+    assert_eq!(create(1).await.status_code(), 429);
+
+    // Exactly the granted vouchers reached the controller — 2, then 1.
+    assert_eq!(h.upstream.received_requests().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_create_the_controller_fails_does_not_eat_the_daily_budget() {
+    let h = harness(|t| t.max_vouchers_per_day = Some(2)).await;
+    // First call fails upstream, later ones succeed.
+    Mock::given(method("POST"))
+        .and(path(format!("{API}/sites/default/hotspot/vouchers")))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .mount(&h.upstream)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!("{API}/sites/default/hotspot/vouchers")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"vouchers": [{"id": "v1"}]})))
+        .mount(&h.upstream)
+        .await;
+
+    let create = || {
+        h.server
+            .post(&format!("{API}/sites/default/hotspot/vouchers"))
+            .add_header("x-api-key", &h.token)
+            .json(&json!({"name": "Guest", "count": 2, "timeLimitMinutes": 60}))
+    };
+
+    // The console answers 503: nothing was issued, so the charge is refunded…
+    assert_eq!(create().await.status_code(), 503);
+    // …and the full budget is still there for the retry.
+    create().await.assert_status_ok();
+}
+
+#[tokio::test]
+async fn info_reports_the_daily_budget_and_what_is_left_of_it() {
+    let h = harness(|t| t.max_vouchers_per_day = Some(5)).await;
+    Mock::given(method("POST"))
+        .and(path(format!("{API}/sites/default/hotspot/vouchers")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"vouchers": [{"id": "v1"}]})))
+        .mount(&h.upstream)
+        .await;
+
+    h.server
+        .post(&format!("{API}/sites/default/hotspot/vouchers"))
+        .add_header("x-api-key", &h.token)
+        .json(&json!({"name": "Guest", "count": 2, "timeLimitMinutes": 60}))
+        .await
+        .assert_status_ok();
+
+    let info: Value = h
+        .server
+        .get("/proxy/info")
+        .add_header("x-api-key", &h.token)
+        .await
+        .json();
+    assert_eq!(info["limits"]["maxVouchersPerDay"], 5);
+    assert_eq!(info["limits"]["vouchersRemainingToday"], 3);
+
+    // A token without a ceiling reports null for both, so a UI can hide the meter.
+    let unlimited = default_harness().await;
+    let info: Value = unlimited
+        .server
+        .get("/proxy/info")
+        .add_header("x-api-key", &unlimited.token)
+        .await
+        .json();
+    assert!(info["limits"]["maxVouchersPerDay"].is_null());
+    assert!(info["limits"]["vouchersRemainingToday"].is_null());
+}
+
+// --- attribution -------------------------------------------------------------
+
+#[tokio::test]
+async fn created_vouchers_carry_the_creating_tokens_stamp() {
+    let h = harness_with(|_| {}, |cfg| cfg.attribution.stamp_token_name = true).await;
+    Mock::given(method("POST"))
+        .and(path(format!("{API}/sites/default/hotspot/vouchers")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"vouchers": [{"id": "v1"}]})))
+        .expect(1)
+        .mount(&h.upstream)
+        .await;
+
+    h.server
+        .post(&format!("{API}/sites/default/hotspot/vouchers"))
+        .add_header("x-api-key", &h.token)
+        .json(&json!({"name": "Guest WiFi", "count": 1, "timeLimitMinutes": 60}))
+        .await
+        .assert_status_ok();
+
+    let sent: Value =
+        serde_json::from_slice(&h.upstream.received_requests().await.unwrap()[0].body).unwrap();
+    assert_eq!(
+        sent["name"], "[test-client] Guest WiFi",
+        "the console's own voucher list should answer \"who issued this\""
+    );
+}
+
+#[tokio::test]
+async fn a_revoke_own_only_token_can_delete_its_own_vouchers() {
+    let h = harness_with(
+        |t| t.revoke_own_only = true,
+        |cfg| cfg.attribution.stamp_token_name = true,
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{API}/sites/default/hotspot/vouchers/v1")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "v1", "code": "123", "name": "[test-client] Guest"
+        })))
+        .expect(1)
+        .mount(&h.upstream)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path(format!("{API}/sites/default/hotspot/vouchers/v1")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .expect(1)
+        .mount(&h.upstream)
+        .await;
+
+    h.server
+        .delete(&format!("{API}/sites/default/hotspot/vouchers/v1"))
+        .add_header("x-api-key", &h.token)
+        .await
+        .assert_status_ok();
+}
+
+#[tokio::test]
+async fn a_revoke_own_only_token_cannot_delete_what_others_created() {
+    let h = harness_with(
+        |t| t.revoke_own_only = true,
+        |cfg| cfg.attribution.stamp_token_name = true,
+    )
+    .await;
+
+    // A voucher stamped by a different token, and one the console admin made
+    // by hand (no stamp at all): both are off limits.
+    for (id, body) in [
+        ("v1", json!({"id": "v1", "name": "[lobby-display] Guest"})),
+        ("v2", json!({"id": "v2", "name": "Admin voucher"})),
+        ("v3", json!({"id": "v3"})),
+        // A near-miss prefix: `test-client-2`'s stamp must not satisfy
+        // `test-client`'s check just because it starts the same way.
+        ("v4", json!({"id": "v4", "name": "[test-client-2] Guest"})),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("{API}/sites/default/hotspot/vouchers/{id}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&h.upstream)
+            .await;
+
+        let res = h
+            .server
+            .delete(&format!("{API}/sites/default/hotspot/vouchers/{id}"))
+            .add_header("x-api-key", &h.token)
+            .await;
+        assert_eq!(res.status_code(), 403, "{id} should have been refused");
+        assert!(res.text().contains("only revoke vouchers it created"));
+    }
+
+    // Not a single DELETE went upstream.
+    assert!(h
+        .upstream
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .all(|r| r.method != wiremock::http::Method::DELETE));
+}
+
+#[tokio::test]
+async fn revoke_own_only_passes_upstream_errors_through_unchanged() {
+    let h = harness_with(
+        |t| t.revoke_own_only = true,
+        |cfg| cfg.attribution.stamp_token_name = true,
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{API}/sites/default/hotspot/vouchers/gone")))
+        .respond_with(
+            ResponseTemplate::new(404).set_body_json(json!({"message": "Voucher not found"})),
+        )
+        .mount(&h.upstream)
+        .await;
+
+    let res = h
+        .server
+        .delete(&format!("{API}/sites/default/hotspot/vouchers/gone"))
+        .add_header("x-api-key", &h.token)
+        .await;
+    assert_eq!(res.status_code(), 404);
+}
+
+#[tokio::test]
+async fn without_the_flag_a_revoke_deletes_without_reading_first() {
+    // The ownership read is an opt-in cost, not a new default round trip.
+    let h = default_harness().await;
+    Mock::given(method("DELETE"))
+        .and(path(format!("{API}/sites/default/hotspot/vouchers/v1")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .expect(1)
+        .mount(&h.upstream)
+        .await;
+
+    h.server
+        .delete(&format!("{API}/sites/default/hotspot/vouchers/v1"))
+        .add_header("x-api-key", &h.token)
+        .await
+        .assert_status_ok();
+    assert_eq!(h.upstream.received_requests().await.unwrap().len(), 1);
+}
+
+// --- idempotent creation -----------------------------------------------------
+
+#[tokio::test]
+async fn a_retried_create_with_an_idempotency_key_is_not_executed_twice() {
+    let h = harness(|t| t.max_vouchers_per_day = Some(2)).await;
+    Mock::given(method("POST"))
+        .and(path(format!("{API}/sites/default/hotspot/vouchers")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "vouchers": [{"id": "v1", "code": "1234567890"}]
+        })))
+        .expect(1)
+        .mount(&h.upstream)
+        .await;
+
+    let send = || {
+        h.server
+            .post(&format!("{API}/sites/default/hotspot/vouchers"))
+            .add_header("x-api-key", &h.token)
+            .add_header("idempotency-key", "checkout-7f3a")
+            .json(&json!({"name": "Guest", "count": 2, "timeLimitMinutes": 60}))
+    };
+
+    let first = send().await;
+    first.assert_status_ok();
+    assert!(first.maybe_header("idempotent-replay").is_none());
+
+    // The retry gets the same body back, marked as a replay, and the mock's
+    // expect(1) proves the console saw exactly one POST.
+    let second = send().await;
+    second.assert_status_ok();
+    assert_eq!(second.header("idempotent-replay"), "true");
+    assert_eq!(first.json::<Value>(), second.json::<Value>());
+
+    // The replay minted nothing, so the daily budget still shows the first
+    // request only: 2 of 2 spent — the next fresh create is refused, but not
+    // because the replay double-charged.
+    let info: Value = h
+        .server
+        .get("/proxy/info")
+        .add_header("x-api-key", &h.token)
+        .await
+        .json();
+    assert_eq!(info["limits"]["vouchersRemainingToday"], 0);
+}
+
+#[tokio::test]
+async fn the_same_key_with_a_different_body_is_a_422() {
+    let h = default_harness().await;
+    Mock::given(method("POST"))
+        .and(path(format!("{API}/sites/default/hotspot/vouchers")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"vouchers": [{"id": "v1"}]})))
+        .expect(1)
+        .mount(&h.upstream)
+        .await;
+
+    h.server
+        .post(&format!("{API}/sites/default/hotspot/vouchers"))
+        .add_header("x-api-key", &h.token)
+        .add_header("idempotency-key", "key-1")
+        .json(&json!({"name": "Guest", "count": 1, "timeLimitMinutes": 60}))
+        .await
+        .assert_status_ok();
+
+    let res = h
+        .server
+        .post(&format!("{API}/sites/default/hotspot/vouchers"))
+        .add_header("x-api-key", &h.token)
+        .add_header("idempotency-key", "key-1")
+        .json(&json!({"name": "Guest", "count": 5, "timeLimitMinutes": 60}))
+        .await;
+    assert_eq!(res.status_code(), 422);
+    assert!(
+        res.text().contains("different request body"),
+        "{}",
+        res.text()
+    );
+}
+
+#[tokio::test]
+async fn a_failed_create_is_not_stored_so_the_retry_really_retries() {
+    let h = default_harness().await;
+    Mock::given(method("POST"))
+        .and(path(format!("{API}/sites/default/hotspot/vouchers")))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .mount(&h.upstream)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!("{API}/sites/default/hotspot/vouchers")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"vouchers": [{"id": "v1"}]})))
+        .expect(1)
+        .mount(&h.upstream)
+        .await;
+
+    let send = || {
+        h.server
+            .post(&format!("{API}/sites/default/hotspot/vouchers"))
+            .add_header("x-api-key", &h.token)
+            .add_header("idempotency-key", "retry-after-503")
+            .json(&json!({"name": "Guest", "count": 1, "timeLimitMinutes": 60}))
+    };
+    assert_eq!(send().await.status_code(), 503);
+    // The second attempt reaches the console instead of replaying the failure.
+    let second = send().await;
+    second.assert_status_ok();
+    assert!(second.maybe_header("idempotent-replay").is_none());
+}
+
+#[tokio::test]
+async fn malformed_idempotency_keys_are_refused_before_anything_happens() {
+    let h = default_harness().await;
+    for bad in ["with space", &"x".repeat(256)] {
+        let res = h
+            .server
+            .post(&format!("{API}/sites/default/hotspot/vouchers"))
+            .add_header("x-api-key", &h.token)
+            .add_header("idempotency-key", bad)
+            .json(&json!({"name": "Guest", "count": 1, "timeLimitMinutes": 60}))
+            .await;
+        assert_eq!(res.status_code(), 400, "{bad:.20} should have been refused");
+    }
+    assert!(h.upstream.received_requests().await.unwrap().is_empty());
+}
+
+// --- readiness ---------------------------------------------------------------
+
+#[tokio::test]
+async fn readyz_reports_ready_without_leaking_and_503_when_the_console_is_gone() {
+    let h = default_harness().await;
+    Mock::given(method("GET"))
+        .and(path(format!("{API}/sites")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": []})))
+        .mount(&h.upstream)
+        .await;
+
+    let res = h.server.get("/readyz").await;
+    res.assert_status_ok();
+    assert_eq!(res.json::<Value>()["status"], "ready");
+
+    // A console that rejects the key is a proxy that cannot serve — but the
+    // unauthenticated caller learns only the status, not the story.
+    let broken = default_harness().await;
+    Mock::given(method("GET"))
+        .and(path(format!("{API}/sites")))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&broken.upstream)
+        .await;
+    let res = broken.server.get("/readyz").await;
+    assert_eq!(res.status_code(), 503);
+    let text = res.text();
+    assert_eq!(broken.server.get("/readyz").await.status_code(), 503);
+    assert!(!text.contains("API key"), "{text}");
+    assert!(!text.contains("rejected"), "{text}");
+    assert!(!text.to_lowercase().contains("controller"), "{text}");
+}
+
+// --- CORS --------------------------------------------------------------------
+
+#[tokio::test]
+async fn without_cors_config_no_cors_headers_exist() {
+    let h = default_harness().await;
+    let res = h
+        .server
+        .get("/healthz")
+        .add_header("origin", "https://vouchers.example")
+        .await;
+    res.assert_status_ok();
+    assert!(res.maybe_header("access-control-allow-origin").is_none());
+}
+
+#[tokio::test]
+async fn an_allowed_origin_gets_cors_headers_and_a_working_preflight() {
+    let h = harness_with(
+        |_| {},
+        |cfg| cfg.server.cors_allowed_origins = vec!["https://vouchers.example".into()],
+    )
+    .await;
+
+    // The preflight is answered before authentication — browsers send no
+    // credentials with it — and allows the headers a client actually needs.
+    let preflight = h
+        .server
+        .method(
+            axum::http::Method::OPTIONS,
+            &format!("{API}/sites/default/hotspot/vouchers"),
+        )
+        .add_header("origin", "https://vouchers.example")
+        .add_header("access-control-request-method", "POST")
+        .await;
+    assert_eq!(preflight.status_code(), 204);
+    assert_eq!(
+        preflight.header("access-control-allow-origin"),
+        "https://vouchers.example"
+    );
+    let allow_headers = preflight.header("access-control-allow-headers");
+    let allow_headers = allow_headers.to_str().unwrap();
+    for needed in ["x-api-key", "authorization", "idempotency-key"] {
+        assert!(allow_headers.contains(needed), "{allow_headers}");
+    }
+    assert!(h.upstream.received_requests().await.unwrap().is_empty());
+
+    // The actual response carries the origin echo and exposes the headers a
+    // script needs to read.
+    let res = h
+        .server
+        .get("/proxy/info")
+        .add_header("x-api-key", &h.token)
+        .add_header("origin", "https://vouchers.example")
+        .await;
+    res.assert_status_ok();
+    assert_eq!(
+        res.header("access-control-allow-origin"),
+        "https://vouchers.example"
+    );
+    let exposed = res.header("access-control-expose-headers");
+    assert!(exposed.to_str().unwrap().contains("retry-after"));
+}
+
+#[tokio::test]
+async fn a_disallowed_origin_gets_no_allow_header_anywhere() {
+    let h = harness_with(
+        |_| {},
+        |cfg| cfg.server.cors_allowed_origins = vec!["https://vouchers.example".into()],
+    )
+    .await;
+
+    let preflight = h
+        .server
+        .method(
+            axum::http::Method::OPTIONS,
+            &format!("{API}/sites/default/hotspot/vouchers"),
+        )
+        .add_header("origin", "https://evil.example")
+        .add_header("access-control-request-method", "POST")
+        .await;
+    // Absence of the header is how CORS says no; the status alone grants nothing.
+    assert!(preflight
+        .maybe_header("access-control-allow-origin")
+        .is_none());
+
+    let res = h
+        .server
+        .get("/healthz")
+        .add_header("origin", "https://evil.example")
+        .await;
+    assert!(res.maybe_header("access-control-allow-origin").is_none());
+}
+
+#[tokio::test]
+async fn the_wildcard_answers_any_origin_with_a_star() {
+    let h = harness_with(
+        |_| {},
+        |cfg| cfg.server.cors_allowed_origins = vec!["*".into()],
+    )
+    .await;
+    let res = h
+        .server
+        .get("/healthz")
+        .add_header("origin", "https://anything.example")
+        .await;
+    assert_eq!(res.header("access-control-allow-origin"), "*");
+}
+
+// --- the OpenAPI document ----------------------------------------------------
+
+#[tokio::test]
+async fn the_openapi_document_is_served_to_authenticated_clients_only() {
+    let h = default_harness().await;
+
+    assert_eq!(h.server.get("/openapi.json").await.status_code(), 401);
+
+    let res = h
+        .server
+        .get("/openapi.json")
+        .add_header("x-api-key", &h.token)
+        .await;
+    res.assert_status_ok();
+    let doc: Value = res.json();
+    assert_eq!(doc["openapi"], "3.1.0");
+    assert!(
+        doc["paths"]["/proxy/network/integration/v1/sites/{siteId}/hotspot/vouchers"].is_object()
+    );
+    assert!(!res.text().contains(UPSTREAM_KEY));
+}
+
+// --- the audit file ----------------------------------------------------------
+
+#[tokio::test]
+async fn the_audit_file_records_grants_refusals_and_anonymous_probes() {
+    let dir = tempfile::tempdir().unwrap();
+    let audit_path = dir.path().join("audit.jsonl");
+    let h = harness_with(
+        |t| t.scopes = vec![Scope::SitesRead],
+        |cfg| cfg.audit.file = Some(audit_path.clone()),
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{API}/sites")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": []})))
+        .mount(&h.upstream)
+        .await;
+
+    // One allowed call, one scope refusal, one anonymous probe of a blocked path.
+    h.server
+        .get(&format!("{API}/sites"))
+        .add_header("x-api-key", &h.token)
+        .await
+        .assert_status_ok();
+    h.server
+        .post(&format!("{API}/sites/default/hotspot/vouchers"))
+        .add_header("x-api-key", &h.token)
+        .json(&json!({"name": "G", "count": 1, "timeLimitMinutes": 60}))
+        .await;
+    h.server.get("/api/self").await;
+
+    let content = std::fs::read_to_string(&audit_path).unwrap();
+    let lines: Vec<Value> = content
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3, "{content}");
+    assert_eq!(lines[0]["token"], "test-client");
+    assert_eq!(lines[0]["action"], "sites:list");
+    assert_eq!(lines[0]["outcome"], "ok");
+    assert_eq!(lines[1]["outcome"], "forbidden");
+    assert_eq!(lines[2]["token"], "-");
+    assert_eq!(lines[2]["action"], "/api/self");
+    // What must never be in it: the token value or the upstream key.
+    assert!(!content.contains(&h.token));
+    assert!(!content.contains(UPSTREAM_KEY));
 }

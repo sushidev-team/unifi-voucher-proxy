@@ -208,6 +208,9 @@ mod tests {
             max_vouchers_per_request: None,
             max_validity_minutes: None,
             rate_limit_per_minute: None,
+            max_vouchers_per_day: None,
+            controller: None,
+            revoke_own_only: false,
             expires_at: None,
         }
     }

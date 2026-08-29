@@ -85,8 +85,10 @@ async fn stub_console_with(
 
 fn controller(addr: std::net::SocketAddr, tls: TlsConfig) -> ControllerConfig {
     ControllerConfig {
+        name: None,
         host: format!("https://{addr}"),
         api_key: Secret::new("upstream-key"),
+        api_key_env: None,
         tls,
     }
 }
@@ -140,6 +142,10 @@ async fn a_different_certificate_is_refused() {
         "expected a pinning failure, got: {msg}"
     );
     assert_eq!(err.status(), axum::http::StatusCode::BAD_GATEWAY);
+    // Its own kind, so audit records, metrics and webhooks can alert on the
+    // one upstream failure that is either an attack or a re-provisioned
+    // console — never just noise.
+    assert_eq!(err.kind(), "pin_mismatch");
 }
 
 #[tokio::test]
