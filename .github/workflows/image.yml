@@ -95,7 +95,7 @@ jobs:
     name: manifest
     if: inputs.push
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     permissions:
       contents: read
       packages: write
