@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.2.0](https://github.com/sushidev-team/unifi-voucher-proxy/compare/v0.1.1...v0.2.0) (2026-12-21)
+
+
+### Features
+
+* add desktop proxy management, calendar rules, guided setup and monitored voucher history ([0bdaaaf](https://github.com/sushidev-team/unifi-voucher-proxy/commit/0bdaaaff64ca94a563bbdee12593c53e1e63057e))
+* add rate limit / improve experience ([5f8bfb2](https://github.com/sushidev-team/unifi-voucher-proxy/commit/5f8bfb2c3bcdec8d440a3bc0340dccf1aba4f6dc))
+
 ## [0.1.1](https://github.com/sushidev-team/unifi-voucher-proxy/compare/v0.1.0...v0.1.1) (2026-08-24)
 
 
