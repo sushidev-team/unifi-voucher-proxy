@@ -42,6 +42,11 @@ pub enum ProxyError {
     #[error("this Idempotency-Key was already used with a different request body")]
     IdempotencyMismatch,
 
+    #[error("journal event id already exists with different contents")]
+    JournalConflict,
+    #[error("journal capacity reached; contact the proxy operator")]
+    JournalFull,
+
     #[error("this proxy only forwards hotspot voucher operations")]
     NotAllowed,
 
@@ -71,6 +76,8 @@ impl ProxyError {
             ProxyError::TokenExpired(_) => StatusCode::UNAUTHORIZED,
             ProxyError::Forbidden(_) => StatusCode::FORBIDDEN,
             ProxyError::IdempotencyMismatch => StatusCode::UNPROCESSABLE_ENTITY,
+            ProxyError::JournalConflict => StatusCode::CONFLICT,
+            ProxyError::JournalFull => StatusCode::INSUFFICIENT_STORAGE,
             ProxyError::NotAllowed => StatusCode::FORBIDDEN,
             ProxyError::BadRequest(_) => StatusCode::BAD_REQUEST,
             ProxyError::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
@@ -89,6 +96,8 @@ impl ProxyError {
             ProxyError::TokenExpired(_) => "token_expired",
             ProxyError::Forbidden(_) => "forbidden",
             ProxyError::IdempotencyMismatch => "idempotency_mismatch",
+            ProxyError::JournalConflict => "journal_conflict",
+            ProxyError::JournalFull => "journal_full",
             ProxyError::NotAllowed => "not_allowed",
             ProxyError::BadRequest(_) => "bad_request",
             ProxyError::RateLimited { .. } => "rate_limited",
@@ -156,6 +165,8 @@ mod tests {
             ProxyError::TokenExpired("2026-01-01T00:00:00Z".into()),
             ProxyError::Forbidden("nope".into()),
             ProxyError::IdempotencyMismatch,
+            ProxyError::JournalConflict,
+            ProxyError::JournalFull,
             ProxyError::NotAllowed,
             ProxyError::BadRequest("bad".into()),
             ProxyError::RateLimited {
@@ -181,6 +192,8 @@ mod tests {
             (StatusCode::UNAUTHORIZED, "token_expired"),
             (StatusCode::FORBIDDEN, "forbidden"),
             (StatusCode::UNPROCESSABLE_ENTITY, "idempotency_mismatch"),
+            (StatusCode::CONFLICT, "journal_conflict"),
+            (StatusCode::INSUFFICIENT_STORAGE, "journal_full"),
             (StatusCode::FORBIDDEN, "not_allowed"),
             (StatusCode::BAD_REQUEST, "bad_request"),
             (StatusCode::TOO_MANY_REQUESTS, "rate_limited"),

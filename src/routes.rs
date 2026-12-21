@@ -4,7 +4,7 @@ use async_graphql_axum::{GraphQLRequest, GraphQLResponse};
 use axum::extract::{Path, State};
 use axum::response::{Html, IntoResponse};
 use axum::routing::{delete, get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use serde_json::{json, Value};
 use tower_http::limit::RequestBodyLimitLayer;
 
@@ -55,12 +55,24 @@ pub fn router_with(state: SharedState, server: &crate::config::ServerConfig) -> 
         }),
     );
 
+    let local = Router::new()
+        .route("/proxy/info", get(info))
+        .route("/proxy/config", get(client_config))
+        .route(
+            "/proxy/journal",
+            get(crate::journal::read).post(crate::journal::append),
+        )
+        .route("/openapi.json", get(openapi))
+        .route("/graphql/schema", get(graphql_sdl))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            audit_local,
+        ));
+
     let router = Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
-        .route("/proxy/info", get(info))
-        .route("/openapi.json", get(openapi))
-        .route("/graphql/schema", get(graphql_sdl))
+        .merge(local)
         .merge(graphql)
         .merge(api)
         // Anything not named above is refused rather than forwarded. This is
@@ -83,6 +95,44 @@ pub fn router_with(state: SharedState, server: &crate::config::ServerConfig) -> 
     }
 }
 
+/// Metadata and journal calls also belong in the operator history. Extract
+/// the caller once and pass it to the handler without charging auth twice.
+async fn audit_local(
+    caller: Caller,
+    mut request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let start = Instant::now();
+    let action = format!("{} {}", request.method(), request.uri().path());
+    request.extensions_mut().insert(caller.clone());
+    let response = next.run(request).await;
+    let live = &caller.live;
+    live.audit.emit(&AuditRecord {
+        token: caller.name(),
+        action: &action,
+        controller: Some(live.controller_name_for(&caller.token)),
+        site: None,
+        target: None,
+        count: None,
+        status: response.status().as_u16(),
+        outcome: if response.status().is_success() {
+            "ok"
+        } else {
+            "rejected"
+        },
+        elapsed: start.elapsed(),
+    });
+    response
+}
+
+/// Only loopback diagnostics for a desktop worker serving TLS on its LAN address.
+pub fn diagnostic_router(state: SharedState) -> Router {
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
+        .with_state(state)
+}
+
 /// The metrics listener: one route, served on its own socket.
 ///
 /// Deliberately not merged into the main router. See
@@ -96,9 +146,15 @@ pub fn metrics_router(state: SharedState) -> Router {
 }
 
 async fn metrics(State(state): State<SharedState>) -> impl IntoResponse {
-    let body = state
+    let live = state.live();
+    let mut body = state
         .metrics
-        .render(env!("CARGO_PKG_VERSION"), state.live().token_count);
+        .render(env!("CARGO_PKG_VERSION"), live.token_count);
+    body.push_str(&live.audit.security_metrics());
+    let due = live.expiring_within_week();
+    body.push_str(&format!(
+        "# TYPE uvp_tokens_expiring_7d gauge\nuvp_tokens_expiring_7d {due}\n"
+    ));
     (
         [(
             axum::http::header::CONTENT_TYPE,
@@ -140,9 +196,12 @@ async fn readyz(State(state): State<SharedState>) -> impl IntoResponse {
 
 /// Tells an authenticated client what it is actually allowed to do, so a UI can
 /// hide controls instead of letting the user hit a 403.
-async fn info(State(state): State<SharedState>, caller: Caller) -> Json<Value> {
+async fn info(
+    State(state): State<SharedState>,
+    Extension(caller): Extension<Caller>,
+) -> Json<Value> {
     state.metrics.record_request(caller.name(), "info", "ok");
-    let live = state.live();
+    let live = caller.live.as_ref();
     let daily = caller.token.effective_max_vouchers_per_day(&live.limits);
     let remaining = live
         .voucher_quota
@@ -162,6 +221,22 @@ async fn info(State(state): State<SharedState>, caller: Caller) -> Json<Value> {
             "vouchersRemainingToday": remaining,
         },
     }))
+}
+
+/// Only this caller's effective configuration; no administration or file data.
+async fn client_config(
+    State(state): State<SharedState>,
+    Extension(caller): Extension<Caller>,
+) -> Result<impl IntoResponse, ProxyError> {
+    state
+        .metrics
+        .record_request(caller.name(), "client_config", "ok");
+    let mut value = caller.client_configuration();
+    crate::journal::enrich(&caller, &caller.live, &mut value)?;
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(value),
+    ))
 }
 
 /// The GraphQL endpoint.
@@ -193,7 +268,7 @@ async fn graphql_handler(
         .record_request(caller.name(), "graphql", outcome);
 
     // The document itself is not logged: variables can carry guest names.
-    let live = state.live();
+    let live = caller.live.as_ref();
     live.audit.emit(&AuditRecord {
         token: caller.name(),
         action: "graphql",
@@ -212,13 +287,19 @@ async fn graphql_handler(
 /// The REST surface as OpenAPI 3.1 — the same courtesy `/graphql/schema` pays
 /// GraphQL clients. Authenticated like it, too: the document is not secret,
 /// but a security component does not describe itself to strangers.
-async fn openapi(State(state): State<SharedState>, caller: Caller) -> Json<Value> {
+async fn openapi(
+    State(state): State<SharedState>,
+    Extension(caller): Extension<Caller>,
+) -> Json<Value> {
     state.metrics.record_request(caller.name(), "openapi", "ok");
     Json(crate::openapi::spec())
 }
 
 /// The schema as SDL, so a client can generate types without introspection.
-async fn graphql_sdl(State(state): State<SharedState>, caller: Caller) -> impl IntoResponse {
+async fn graphql_sdl(
+    State(state): State<SharedState>,
+    Extension(caller): Extension<Caller>,
+) -> impl IntoResponse {
     state
         .metrics
         .record_request(caller.name(), "graphql:schema", "ok");
@@ -249,7 +330,7 @@ async fn not_allowed(
 
 async fn list_sites(State(state): State<SharedState>, caller: Caller) -> ProxyResult<Json<Value>> {
     let started = Instant::now();
-    let live = state.live();
+    let live = caller.live.as_ref();
     let mut upstream = Duration::ZERO;
 
     // Every exit runs through `finish`, including the refusals. A `?` here
@@ -257,7 +338,7 @@ async fn list_sites(State(state): State<SharedState>, caller: Caller) -> ProxyRe
     // what it allowed answers half the question it exists to answer.
     let result = async {
         caller.require_scope(Scope::SitesRead)?;
-        caller.charge(&live, "sites:list")?;
+        caller.charge(live, "sites:list")?;
         let up = Instant::now();
         let body = live.upstream_for(&caller.token)?.list_sites().await;
         upstream = up.elapsed();
@@ -304,13 +385,13 @@ async fn list_vouchers(
     Path(site): Path<String>,
 ) -> ProxyResult<Json<Value>> {
     let started = Instant::now();
-    let live = state.live();
+    let live = caller.live.as_ref();
     let mut upstream = Duration::ZERO;
 
     let result = async {
         caller.require_scope(Scope::VouchersRead)?;
         caller.require_site(&site)?;
-        caller.charge(&live, "vouchers:list")?;
+        caller.charge(live, "vouchers:list")?;
         let up = Instant::now();
         let body = live.upstream_for(&caller.token)?.list_vouchers(&site).await;
         upstream = up.elapsed();
@@ -339,7 +420,7 @@ async fn create_vouchers(
     Json(body): Json<Value>,
 ) -> ProxyResult<axum::response::Response> {
     let started = Instant::now();
-    let live = state.live();
+    let live = caller.live.as_ref();
     let mut upstream = Duration::ZERO;
     let mut count = None;
     let mut replayed = false;
@@ -351,7 +432,7 @@ async fn create_vouchers(
         // fixed lookups a caller cannot make expensive; parsing and policy work
         // on data the caller controls, so a client that only ever sends rejects
         // would otherwise get that work for free.
-        caller.charge(&live, "vouchers:create")?;
+        caller.charge(live, "vouchers:create")?;
 
         let idem_key = match headers.get("idempotency-key") {
             Some(value) => {
@@ -366,6 +447,7 @@ async fn create_vouchers(
 
         let mut request = CreateVoucherRequest::parse(&body)?;
         request.enforce(caller.ceilings)?;
+        caller.enforce_client_policy(&request)?;
         count = Some(request.count);
         if live.attribution.stamp_token_name {
             request.stamp(caller.name());
@@ -376,35 +458,37 @@ async fn create_vouchers(
         // A replay answers from the store before the daily budget or the
         // console are touched: the vouchers already exist, so nothing new may
         // be charged or created.
-        let body_hash = IdempotencyCache::body_hash(&body);
-        if let Some(key) = &idem_key {
+        let reservation = if let Some(key) = &idem_key {
+            let guard = live.idempotency.lock(caller.name(), key).await;
+            let body_hash = IdempotencyCache::request_hash(&site, &upstream_body);
             if let Some(stored) = live.idempotency.lookup(caller.name(), key, &body_hash)? {
                 replayed = true;
+                count = None; // A replay did not issue any new vouchers.
                 return Ok(stored);
             }
-        }
+            Some((guard, key, body_hash))
+        } else {
+            None
+        };
 
         // The daily budget is charged only for a request everything else has
         // already accepted, and refunded when the console then fails — nothing
         // was issued, so a flaky upstream must not eat the day's quota.
-        caller.charge_vouchers(&live, request.count, "vouchers:create")?;
+        let charged_at = caller.charge_vouchers(live, request.count, "vouchers:create")?;
 
         let up = Instant::now();
         let created = client.create_vouchers(&site, &upstream_body).await;
         upstream = up.elapsed();
         match &created {
             Ok(response) => {
-                if let Some(key) = &idem_key {
+                if let Some((_guard, key, body_hash)) = reservation {
                     live.idempotency
                         .store(caller.name(), key, body_hash, response);
                 }
             }
             Err(_) => {
-                live.voucher_quota.refund(
-                    &caller.token,
-                    request.count,
-                    time::OffsetDateTime::now_utc(),
-                );
+                live.voucher_quota
+                    .refund(&caller.token, request.count, charged_at);
             }
         }
         created
@@ -440,13 +524,13 @@ async fn delete_voucher(
     Path((site, voucher)): Path<(String, String)>,
 ) -> ProxyResult<Json<Value>> {
     let started = Instant::now();
-    let live = state.live();
+    let live = caller.live.as_ref();
     let mut upstream = Duration::ZERO;
 
     let result = async {
         caller.require_scope(Scope::VouchersRevoke)?;
         caller.require_site(&site)?;
-        caller.charge(&live, "vouchers:revoke")?;
+        caller.charge(live, "vouchers:revoke")?;
         let client = live.upstream_for(&caller.token)?;
         let up = Instant::now();
         let deleted = async {
@@ -506,7 +590,7 @@ fn finish(
             state.metrics.record_vouchers_created(caller.name(), n);
         }
     }
-    let live = state.live();
+    let live = caller.live.as_ref();
     live.audit.emit(&AuditRecord {
         token: caller.name(),
         action,

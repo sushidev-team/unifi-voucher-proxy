@@ -140,6 +140,20 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn integer_limits_accept_numbers_strings_and_unusable_values() {
+        for (value, expected) in [
+            (json!(480), Some(480)),
+            (json!("480"), Some(480)),
+            (json!("invalid"), None),
+            (json!(null), None),
+        ] {
+            let voucher =
+                Voucher::from_json(&json!({"id": "v1", "timeLimitMinutes": value})).unwrap();
+            assert_eq!(voucher.time_limit_minutes, expected);
+        }
+    }
+
+    #[test]
     fn reads_sites_in_every_shape_the_api_uses() {
         let body = json!({"data": [
             {"id": "a", "name": "Default"},

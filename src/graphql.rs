@@ -99,12 +99,12 @@ pub struct CreateVoucherInput {
     /// Label shown on the voucher.
     pub name: String,
     /// How many to create. Bounded by the token's ceiling.
-    #[graphql(default = 1)]
+    #[graphql(default = 1u32)]
     pub count: u32,
     /// Validity once redeemed. Bounded by the token's ceiling.
     pub time_limit_minutes: u64,
     /// Devices allowed per voucher.
-    #[graphql(default = 1)]
+    #[graphql(default = 1u32)]
     pub authorized_guest_limit: u32,
     pub data_usage_limit_m_bytes: Option<u64>,
     pub rx_rate_limit_kbps: Option<u64>,
@@ -132,8 +132,8 @@ impl Query {
     /// What this token may do. Needs no scope — a client is always allowed to
     /// ask about itself, and it is how a UI knows which controls to show.
     async fn info(&self, ctx: &Context<'_>) -> async_graphql::Result<TokenInfo> {
-        let (state, caller) = ctx_parts(ctx)?;
-        let live = state.live();
+        let (_, caller) = ctx_parts(ctx)?;
+        let live = caller.live.as_ref();
         let daily = caller.token.effective_max_vouchers_per_day(&live.limits);
         let remaining = live
             .voucher_quota
@@ -158,9 +158,9 @@ impl Query {
     /// Sites this token may use. Sites outside its allowlist are not listed.
     async fn sites(&self, ctx: &Context<'_>) -> async_graphql::Result<Vec<Site>> {
         let (state, caller) = ctx_parts(ctx)?;
-        let live = state.live();
+        let live = caller.live.as_ref();
         caller.require_scope(Scope::SitesRead).map_err(to_gql)?;
-        caller.charge(&live, "graphql:sites").map_err(to_gql)?;
+        caller.charge(live, "graphql:sites").map_err(to_gql)?;
 
         let up = std::time::Instant::now();
         let body = live
@@ -185,10 +185,10 @@ impl Query {
         site_id: String,
     ) -> async_graphql::Result<Vec<Voucher>> {
         let (state, caller) = ctx_parts(ctx)?;
-        let live = state.live();
+        let live = caller.live.as_ref();
         caller.require_scope(Scope::VouchersRead).map_err(to_gql)?;
         caller.require_site(&site_id).map_err(to_gql)?;
-        caller.charge(&live, "graphql:vouchers").map_err(to_gql)?;
+        caller.charge(live, "graphql:vouchers").map_err(to_gql)?;
 
         let up = std::time::Instant::now();
         let body = live
@@ -220,7 +220,7 @@ impl Mutation {
         idempotency_key: Option<String>,
     ) -> async_graphql::Result<Vec<Voucher>> {
         let (state, caller) = ctx_parts(ctx)?;
-        let live = state.live();
+        let live = caller.live.as_ref();
         caller
             .require_scope(Scope::VouchersCreate)
             .map_err(to_gql)?;
@@ -228,7 +228,7 @@ impl Mutation {
         // Same ordering as the REST route: the quota is spent before policy
         // looks at caller-supplied values, so a stream of rejects is not free.
         caller
-            .charge(&live, "graphql:createVouchers")
+            .charge(live, "graphql:createVouchers")
             .map_err(to_gql)?;
         if let Some(key) = &idempotency_key {
             IdempotencyCache::validate_key(key).map_err(to_gql)?;
@@ -236,6 +236,7 @@ impl Mutation {
 
         let mut request: CreateVoucherRequest = input.into();
         request.enforce(caller.ceilings).map_err(to_gql)?;
+        caller.enforce_client_policy(&request).map_err(to_gql)?;
         if live.attribution.stamp_token_name {
             request.stamp(caller.name());
         }
@@ -246,8 +247,9 @@ impl Mutation {
         // console are touched. The fingerprint covers the *upstream* body, so
         // "same key, same input" replays and "same key, other input" refuses —
         // the same rule the REST route applies.
-        let body_hash = IdempotencyCache::body_hash(&upstream_body);
-        if let Some(key) = &idempotency_key {
+        let reservation = if let Some(key) = &idempotency_key {
+            let guard = live.idempotency.lock(caller.name(), key).await;
+            let body_hash = IdempotencyCache::request_hash(&site_id, &upstream_body);
             if let Some(stored) = live
                 .idempotency
                 .lookup(caller.name(), key, &body_hash)
@@ -255,28 +257,28 @@ impl Mutation {
             {
                 return Ok(Voucher::list(&stored));
             }
-        }
+            Some((guard, key, body_hash))
+        } else {
+            None
+        };
 
         // Same rule as the REST route: the daily budget is charged only for a
         // request everything else has accepted, and refunded when the console
         // then fails.
-        caller
-            .charge_vouchers(&live, request.count, "graphql:createVouchers")
+        let charged_at = caller
+            .charge_vouchers(live, request.count, "graphql:createVouchers")
             .map_err(to_gql)?;
 
         let up = std::time::Instant::now();
         let body = match client.create_vouchers(&site_id, &upstream_body).await {
             Ok(body) => body,
             Err(e) => {
-                live.voucher_quota.refund(
-                    &caller.token,
-                    request.count,
-                    time::OffsetDateTime::now_utc(),
-                );
+                live.voucher_quota
+                    .refund(&caller.token, request.count, charged_at);
                 return Err(to_gql(e));
             }
         };
-        if let Some(key) = &idempotency_key {
+        if let Some((_guard, key, body_hash)) = reservation {
             live.idempotency.store(caller.name(), key, body_hash, &body);
         }
         state
@@ -296,13 +298,13 @@ impl Mutation {
         voucher_id: String,
     ) -> async_graphql::Result<RevokeResult> {
         let (state, caller) = ctx_parts(ctx)?;
-        let live = state.live();
+        let live = caller.live.as_ref();
         caller
             .require_scope(Scope::VouchersRevoke)
             .map_err(to_gql)?;
         caller.require_site(&site_id).map_err(to_gql)?;
         caller
-            .charge(&live, "graphql:revokeVoucher")
+            .charge(live, "graphql:revokeVoucher")
             .map_err(to_gql)?;
 
         let client = live.upstream_for(&caller.token).map_err(to_gql)?;
@@ -415,11 +417,66 @@ mod tests {
         assert_eq!(back.authorized_guest_limit, 3);
         assert_eq!(back.data_usage_limit_m_bytes, Some(2048));
         assert_eq!(back.rx_rate_limit_kbps, None);
+        let raw = back
+            .as_raw_value()
+            .expect("an input object's raw value is itself");
+        assert!(std::ptr::eq(raw, &back));
 
         // The input carries a guest-facing label, so make sure debug output
         // stays a plain struct dump and does not acquire any redaction the
         // caller might mistake for a secret being handled.
         assert!(format!("{back:?}").contains("Guest"));
+    }
+
+    #[test]
+    fn omitted_input_fields_use_defaults_and_wrong_field_types_are_rejected() {
+        use async_graphql::{InputType, Name, Value};
+        let minimal = async_graphql::value!({"name": "Guest", "timeLimitMinutes": 60});
+        let input = CreateVoucherInput::parse(Some(minimal)).unwrap();
+        assert_eq!(input.count, 1);
+        assert_eq!(input.authorized_guest_limit, 1);
+        assert_eq!(input.data_usage_limit_m_bytes, None);
+        for field in [
+            "name",
+            "count",
+            "timeLimitMinutes",
+            "authorizedGuestLimit",
+            "dataUsageLimitMBytes",
+            "rxRateLimitKbps",
+            "txRateLimitKbps",
+        ] {
+            let mut values = async_graphql::indexmap::IndexMap::from([
+                (Name::new("name"), Value::String("Guest".into())),
+                (Name::new("timeLimitMinutes"), Value::Number(60.into())),
+            ]);
+            values.insert(Name::new(field), Value::Boolean(true));
+            assert!(
+                CreateVoucherInput::parse(Some(Value::Object(values))).is_err(),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_input_object_refuses_non_objects_and_missing_required_fields() {
+        use async_graphql::{InputType, Value};
+        for value in [
+            None,
+            Some(Value::Null),
+            Some(Value::String("wrong shape".into())),
+            Some(Value::List(Vec::new())),
+            Some(Value::Object(Default::default())),
+        ] {
+            assert!(CreateVoucherInput::parse(value).is_err());
+        }
+    }
+
+    #[test]
+    fn the_generated_input_field_set_matches_the_voucher_creation_contract() {
+        use async_graphql::InputType;
+        let fields =
+            CreateVoucherInput::federation_fields().expect("input objects expose their field set");
+        assert_eq!(fields, "{ name count timeLimitMinutes authorizedGuestLimit dataUsageLimitMBytes rxRateLimitKbps txRateLimitKbps }");
     }
 
     #[test]

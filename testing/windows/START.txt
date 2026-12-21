@@ -1,0 +1,54 @@
+UniFi Proxy Server | Windows 11 ARM64 | Lokaler Funktionstest
+
+Dieses unsignierte Testpaket ist für eine separate Windows-VM gedacht.
+Nur Testdaten verwenden. Alles läuft innerhalb der VM auf 127.0.0.1.
+Kein echter UniFi Controller, kein Portforwarding und keine Adminrechte nötig.
+
+1. Das ZIP in Windows vollständig in einen eigenen lokalen Ordner entpacken.
+   WebView2Loader.dll und unifi-proxy-server.exe im selben Ordner lassen.
+   Die Oberfläche benötigt die Microsoft Edge WebView2 Runtime.
+
+2. fake-controller.exe starten und das Fenster offen lassen.
+   Aus der Zeile "fingerprint" die 64 Zeichen nach dem Leerzeichen kopieren.
+   Bei jedem Neustart des Testcontrollers ändert sich dieser Wert.
+
+3. unifi-proxy-server.exe öffnen und unter Einstellungen eintragen
+
+   HTTPS-Host               https://127.0.0.1:8443
+   UniFi API-Schlüssel      test-api-key
+   Zertifikat-Fingerabdruck aus dem laufenden Testcontroller
+   Lokaler Port             8080
+
+   Einstellungen speichern. Den Autostart für diesen Test ausgeschaltet lassen.
+
+4. Token-Test.cmd öffnen. Dann in der App ein Token namens A erstellen.
+   Als Standort-ID default eintragen und die Leserechte beibehalten.
+   Den einmal angezeigten Wert direkt in das Testfenster einfügen und Enter
+   drücken. Für B wiederholen. Die Eingabe ist verdeckt. Das Kopieren nutzt
+   die Systemzwischenablage. Keine echten Schlüssel oder Tokens verwenden.
+
+5. In der Übersicht auf Dienst starten und dann Verbindung testen klicken.
+   Sobald die Verbindung steht, im Testfenster Enter drücken.
+   Erwartet werden A und B mit jeweils HTTP 200.
+
+6. Nur A in der App widerrufen und im Testfenster Enter drücken.
+   Erwartet werden A mit HTTP 401 und B mit HTTP 200.
+   In Verlauf die erfolgreichen Aufrufe und den Widerruf kontrollieren.
+   Abgelehnte Anfragen können ohne Token-Namen im gesamten Verlauf stehen.
+
+7. Die Oberfläche schließen. Im Browser der VM muss
+   http://127.0.0.1:8080/healthz weiter antworten.
+   App erneut öffnen, Dienst stoppen und auch B widerrufen.
+   Den Testcontroller mit Strg+C beenden.
+
+Bei einer Wiederholung neue Token-Namen verwenden, z. B. A2 und B2.
+Im Testfenster A2 als A und B2 als B eingeben. Nach einem Neustart des
+Testcontrollers bei gestopptem Dienst den neuen Fingerabdruck zusammen mit
+test-api-key speichern. Der Verbindungstest kann bis zu 10 Sekunden lang
+das vorige Ergebnis anzeigen.
+
+Der Dienst läuft im angemeldeten Benutzerkonto. Der Testcontroller startet
+separat. Das Entfernen des Programmordners löscht keine Einstellungen.
+Verlauf und Einstellungen bleiben in
+%LOCALAPPDATA%\dev.sushidev.unifi-proxy-server\
+und der Testschlüssel in der Windows-Anmeldeinformationsverwaltung.

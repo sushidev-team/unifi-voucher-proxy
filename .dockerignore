@@ -5,3 +5,12 @@ target/
 !README.md
 config.toml
 .env
+
+desktop/
+coverage/
+.env.*
+*.key
+*.p8
+*.p12
+*.pfx
+*.keychain*

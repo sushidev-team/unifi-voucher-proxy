@@ -6,21 +6,32 @@ services:
     build: .
     restart: unless-stopped
     ports:
-      - "8080:8080"
+      # HTTP only on the Docker host. Place an HTTPS reverse proxy there for mobile clients.
+      - "127.0.0.1:8080:8080"
       # Metrics stay on the host loopback — never the network the clients are on.
       - "127.0.0.1:9090:9090"
     volumes:
+      - proxy-limits:/var/lib/proxy-limits
       - ./config.toml:/etc/unifi-voucher-proxy/config.toml:ro
-      # For the [audit] file sink: the image runs read-only, so the audit file
-      # needs a writable volume of its own.
+      # For audit.file and/or audit.sqlite: mount a writable local directory.
+      # SQLite also writes -wal/-shm files beside the database. Make the host
+      # directory writable by uid/gid 65532 before enabling this mount.
       # - ./audit:/var/log/unifi-voucher-proxy
+      # Optional journal uses a separate directory/database (also uid/gid 65532).
+      # - ./journal:/var/lib/unifi-voucher-proxy
     environment:
       # Keep the controller key out of the config file and out of your backups.
       UVP_CONTROLLER__API_KEY: ${UNIFI_API_KEY:?set UNIFI_API_KEY in .env}
       UVP_LOG_FORMAT: json
+      UVP_SERVER__BIND: 0.0.0.0:8080
+      UVP_SERVER__BEHIND_HTTPS_PROXY: "true"
+      UVP_LIMITS__QUOTA_SQLITE: /var/lib/proxy-limits/daily.sqlite3
       UVP_SERVER__METRICS_BIND: 0.0.0.0:9090
-    # The process needs nothing but an outbound socket.
+    # Audit storage uses the explicit writable volume above when enabled.
     read_only: true
     cap_drop: [ALL]
     security_opt:
       - no-new-privileges:true
+
+volumes:
+  proxy-limits:

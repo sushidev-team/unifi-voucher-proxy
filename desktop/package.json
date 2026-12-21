@@ -1,0 +1,14 @@
+{
+  "name": "unifi-proxy-server",
+  "private": true,
+  "scripts": {
+    "tauri": "tauri",
+    "build": "tauri build --ci --no-sign",
+    "test:release": "node tests/catalog.mjs && node --test tests/release.test.mjs",
+    "test": "npm run test:release && node tests/ui.mjs"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.13.1",
+    "playwright": "1.66.1"
+  }
+}

@@ -3,15 +3,46 @@
 //! The per-minute rate limit bounds *load* on the console; this bounds
 //! *damage*: a compromised reception device that politely stays under its rate
 //! limit can still mint vouchers from open to close, and the daily ceiling is
-//! what stops that. Days are UTC calendar days, counted in memory — a restart
-//! or config reload starts the day afresh, which errs on the side of not
-//! locking legitimate clients out after an operational restart.
+//! what stops that. Days are UTC calendar days, stored transactionally in SQLite for
+//! deployed services. Only embedded callers without a path use memory.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use anyhow::{ensure, Result as AnyResult};
+use rusqlite::{params, Connection, OptionalExtension};
+use std::path::Path;
 use time::OffsetDateTime;
+
+fn ledger(path: &Path) -> AnyResult<Mutex<Connection>> {
+    let mut db = crate::audit_sqlite::open_private_connection(path)?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    const ID: i64 = 0x55565051;
+    let app: i64 = tx.pragma_query_one(None, "application_id")?;
+    if app == 0 {
+        const COUNT_OBJECTS: &str =
+            "SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'";
+        let objects: i64 = tx.query_row(COUNT_OBJECTS, [], |r| r.get(0))?;
+        ensure!(objects == 0, "choose a dedicated daily quota database");
+        tx.execute_batch("CREATE TABLE daily(token TEXT NOT NULL, day INTEGER NOT NULL, spent INTEGER NOT NULL CHECK(spent>=0), PRIMARY KEY(token,day)) STRICT;")?;
+        tx.pragma_update(None, "application_id", ID)?;
+        tx.pragma_update(None, "user_version", 1)?;
+    }
+    ensure!(
+        tx.pragma_query_one::<i64>(None, "application_id")? == ID
+            && tx.pragma_query_one::<i64>(None, "user_version")? == 1,
+        "unsupported quota database"
+    );
+    tx.execute(
+        "DELETE FROM daily WHERE day < ?1",
+        [OffsetDateTime::now_utc().date().to_julian_day() - 1],
+    )?;
+    tx.commit()?;
+    db.pragma_update(None, "journal_mode", "WAL")?;
+    db.pragma_update(None, "synchronous", "FULL")?;
+    Ok(Mutex::new(db))
+}
 
 use crate::config::{Config, TokenConfig};
 
@@ -20,12 +51,13 @@ use crate::config::{Config, TokenConfig};
 pub struct VoucherQuota {
     /// Token name → effective daily ceiling. Unlimited tokens have no entry.
     ceilings: HashMap<String, u64>,
+    disk: Option<Mutex<Connection>>,
     /// Token name → (julian day the count belongs to, vouchers charged).
     used: Mutex<HashMap<String, (i32, u64)>>,
 }
 
 impl VoucherQuota {
-    pub fn from_config(cfg: &Config) -> Self {
+    pub fn from_config(cfg: &Config) -> AnyResult<Self> {
         let mut ceilings = HashMap::new();
         for t in &cfg.tokens {
             let daily = t.effective_max_vouchers_per_day(&cfg.limits);
@@ -33,10 +65,12 @@ impl VoucherQuota {
                 ceilings.insert(t.name.clone(), u64::from(daily));
             }
         }
-        Self {
+        let disk = cfg.limits.quota_sqlite.as_deref().map(ledger).transpose()?;
+        Ok(Self {
             ceilings,
+            disk,
             used: Mutex::new(HashMap::new()),
-        }
+        })
     }
 
     /// Charges `count` vouchers against the day `now` falls on.
@@ -58,6 +92,19 @@ impl VoucherQuota {
             return Ok(());
         };
         let today = now.date().to_julian_day();
+        if let Some(db) = &self.disk {
+            // The comparison and update share a single write statement, even
+            // across service restarts, reload generations and concurrent workers.
+            let db = db.lock().expect("quota lock poisoned");
+            return match db.execute(
+                "INSERT INTO daily(token,day,spent) SELECT ?1,?2,?3 WHERE ?3<=?4
+                ON CONFLICT(token,day) DO UPDATE SET spent=spent+excluded.spent WHERE spent+excluded.spent<=?4",
+                params![token.name,today,count,ceiling as i64]) {
+                Ok(1)=>Ok(()),
+                Ok(_)=>Err(until_next_utc_day(now)),
+                Err(_)=>{tracing::error!("daily quota storage unavailable, refusing issuance"); Err(Duration::from_secs(5))}
+            };
+        }
         let mut used = self.used.lock().expect("voucher quota poisoned");
         let entry = used.entry(token.name.clone()).or_insert((today, 0));
         if entry.0 != today {
@@ -78,6 +125,20 @@ impl VoucherQuota {
     /// was never charged.
     pub fn refund(&self, token: &TokenConfig, count: u32, now: OffsetDateTime) {
         let today = now.date().to_julian_day();
+        if let Some(db) = &self.disk {
+            if db
+                .lock()
+                .expect("quota lock poisoned")
+                .execute(
+                    "UPDATE daily SET spent=max(0,spent-?1) WHERE token=?2 AND day=?3",
+                    params![count, token.name, today],
+                )
+                .is_err()
+            {
+                tracing::error!("daily quota refund failed");
+            }
+            return;
+        }
         let mut used = self.used.lock().expect("voucher quota poisoned");
         if let Some(entry) = used.get_mut(&token.name) {
             if entry.0 == today {
@@ -91,6 +152,20 @@ impl VoucherQuota {
     pub fn remaining_today(&self, token: &TokenConfig, now: OffsetDateTime) -> Option<u64> {
         let &ceiling = self.ceilings.get(&token.name)?;
         let today = now.date().to_julian_day();
+        if let Some(db) = &self.disk {
+            let spent = db
+                .lock()
+                .expect("quota lock poisoned")
+                .query_row(
+                    "SELECT spent FROM daily WHERE token=?1 AND day=?2",
+                    params![token.name, today],
+                    |r| r.get::<_, u32>(0).map(u64::from),
+                )
+                .optional();
+            return Some(
+                ceiling.saturating_sub(spent.unwrap_or(Some(ceiling)).unwrap_or_default()),
+            );
+        }
         let used = self.used.lock().expect("voucher quota poisoned");
         let spent = match used.get(&token.name) {
             Some(&(day, spent)) if day == today => spent,
@@ -124,6 +199,7 @@ mod tests {
             rate_limit_per_minute: None,
             max_vouchers_per_day: daily,
             controller: None,
+            client_profile: None,
             revoke_own_only: false,
             expires_at: None,
         }
@@ -141,11 +217,66 @@ mod tests {
             },
             attribution: Default::default(),
             audit: Default::default(),
+            journal: Default::default(),
+            client_profiles: Vec::new(),
             tokens,
         })
+        .unwrap()
     }
 
     const NOON: OffsetDateTime = datetime!(2026-06-01 12:00:00 UTC);
+
+    #[test]
+    fn a_nonempty_unrelated_database_is_left_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("other.sqlite");
+        let db = crate::audit_sqlite::open_private_connection(&file).unwrap();
+        db.execute("CREATE TABLE unrelated (id INTEGER)", [])
+            .unwrap();
+        assert!(ledger(&file).unwrap_err().to_string().contains("dedicated"));
+        assert_eq!(
+            db.pragma_query_one::<i64>(None, "application_id").unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn concurrent_connections_and_restarts_share_a_daily_ceiling() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("daily.sqlite3");
+        let device = token("lobby", Some(3));
+        let at = OffsetDateTime::now_utc();
+        let open = || {
+            let mut limits = quota_for(vec![device.clone()], 0);
+            limits.disk = Some(ledger(&db_path).unwrap());
+            limits
+        };
+        let first = open();
+        let second = open();
+        std::thread::scope(|scope| {
+            let a = scope.spawn(|| first.try_charge(&device, 2, at));
+            let b = scope.spawn(|| second.try_charge(&device, 2, at));
+            assert_ne!(a.join().unwrap().is_ok(), b.join().unwrap().is_ok());
+        });
+        drop((first, second));
+        let reopened = open();
+        assert_eq!(reopened.remaining_today(&device, at), Some(1));
+        reopened.refund(&device, 1, at);
+        assert_eq!(reopened.remaining_today(&device, at), Some(2));
+        let next = at + time::Duration::days(1);
+        assert_eq!(reopened.remaining_today(&device, next), Some(3));
+        reopened
+            .disk
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TABLE daily")
+            .unwrap();
+        assert!(reopened.try_charge(&device, 1, next).is_err());
+        assert_eq!(reopened.remaining_today(&device, next), Some(0));
+        reopened.refund(&device, 1, next);
+    }
 
     #[test]
     fn charges_until_the_ceiling_and_then_refuses_wholesale() {

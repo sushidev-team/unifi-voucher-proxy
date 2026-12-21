@@ -1,14 +1,14 @@
 # Statically linked against musl so the runtime image can be `scratch`: no
 # shell, no package manager, no libc — nothing for an attacker who lands inside
 # the container to pivot with, and nothing to patch on a CVE treadmill.
-FROM rust:1.97-alpine AS builder
+FROM rust:1.100-alpine AS builder
 
-RUN apk add --no-cache musl-dev
+RUN apk add --no-cache build-base cmake perl linux-headers
 
 WORKDIR /build
 
 # `release` builds fast and is what CI and branch images use. `dist` adds fat
-# LTO for a ~2.6 MiB smaller binary and is what the release pipeline passes.
+# LTO for the release pipeline.
 ARG PROFILE=release
 
 # Dependencies first, so editing src/ does not re-download the world.
@@ -28,14 +28,17 @@ RUN touch src/main.rs src/lib.rs && \
     cargo build --profile ${PROFILE} --locked
 
 
+RUN mkdir /proxy-limits && chown 65532:65532 /proxy-limits && chmod 700 /proxy-limits
+
 FROM scratch
+COPY --from=builder --chown=65532:65532 /proxy-limits/ /var/lib/proxy-limits/
 
 ARG PROFILE=release
 COPY --from=builder /build/target/${PROFILE}/unifi-voucher-proxy /usr/local/bin/unifi-voucher-proxy
 
 # 65532 is the conventional "nonroot" uid. No /etc/passwd is needed for a
 # numeric user, and the binary writes to disk only if you configure the
-# [audit] file sink — which then needs its own writable volume.
+# [audit] JSONL/SQLite sinks — which then need a writable directory volume.
 USER 65532:65532
 
 EXPOSE 8080

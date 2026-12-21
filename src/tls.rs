@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, Context, Result};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::{ring, verify_tls12_signature, verify_tls13_signature, CryptoProvider};
+use rustls::crypto::{aws_lc_rs, verify_tls12_signature, verify_tls13_signature, CryptoProvider};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, Error as TlsError, SignatureScheme};
 use sha2::{Digest, Sha256};
@@ -34,7 +34,7 @@ pub fn normalize_fingerprint(raw: &str) -> Result<String> {
 }
 
 fn provider() -> Arc<CryptoProvider> {
-    Arc::new(ring::default_provider())
+    Arc::new(aws_lc_rs::default_provider())
 }
 
 /// Verifies the leaf certificate by exact SHA-256 match and nothing else.
@@ -214,6 +214,15 @@ pub fn server_config(
     cert_file: &std::path::Path,
     key_file: &std::path::Path,
 ) -> Result<rustls::ServerConfig> {
+    listener_config(cert_file, key_file, None)
+}
+
+/// Require a certificate from the configured device CA before accepting HTTP.
+pub fn listener_config(
+    cert_file: &std::path::Path,
+    key_file: &std::path::Path,
+    client_ca: Option<&std::path::Path>,
+) -> Result<rustls::ServerConfig> {
     use rustls::pki_types::pem::PemObject;
 
     let certs = CertificateDer::pem_file_iter(cert_file)
@@ -228,10 +237,25 @@ pub fn server_config(
     let key = rustls::pki_types::PrivateKeyDer::from_pem_file(key_file)
         .map_err(|e| anyhow!("server.tls.key_file {}: {e}", key_file.display()))?;
 
-    rustls::ServerConfig::builder_with_provider(provider())
+    let builder = rustls::ServerConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()
-        .context("failed to select TLS protocol versions")?
-        .with_no_client_auth()
+        .context("failed to select TLS protocol versions")?;
+    let builder = if let Some(path) = client_ca {
+        let mut roots = rustls::RootCertStore::empty();
+        for certificate in CertificateDer::pem_file_iter(path).context("cannot read device CA")? {
+            roots.add(certificate?).context("invalid device CA")?;
+        }
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots),
+            provider(),
+        )
+        .build()
+        .context("missing or invalid device CA")?;
+        builder.with_client_cert_verifier(verifier)
+    } else {
+        builder.with_no_client_auth()
+    };
+    builder
         .with_single_cert(certs, key)
         .context("server.tls: the certificate and key do not form a usable pair")
 }
@@ -252,7 +276,7 @@ pub async fn probe_fingerprint(url: &str, timeout: std::time::Duration) -> Resul
         .with_no_client_auth();
 
     let client = reqwest::Client::builder()
-        .use_preconfigured_tls(tls)
+        .tls_backend_preconfigured(tls)
         .timeout(timeout)
         .build()
         .context("failed to build probe client")?;

@@ -1,8 +1,8 @@
 [package]
 name = "unifi-voucher-proxy"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.97"
 description = "A scoped, auditable proxy for the UniFi Network Integration API. Holds your full-control API key so apps never see it."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/sushidev-team/unifi-voucher-proxy"
@@ -30,60 +30,55 @@ axum = "0.8"
 async-graphql = { version = "7", default-features = false, features = ["graphiql"] }
 async-graphql-axum = "7"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "net"] }
-tower = "0.5"
-tower-http = { version = "0.6", features = ["trace", "limit", "timeout"] }
-hyper = "1"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-manual-roots"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+tower-http = { version = "0.7", features = ["limit"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 # `std` unlocks the PEM file helpers `server.tls` loads its material with.
 rustls-pki-types = { version = "1", features = ["std"] }
-webpki-roots = "0.26"
+webpki-roots = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-toml = "0.8"
+toml = "1"
 figment = { version = "0.10", features = ["toml", "env"] }
-argon2 = "0.5"
-password-hash = { version = "0.5", features = ["rand_core", "alloc"] }
-subtle = "2"
-sha2 = "0.10"
+argon2 = { version = "0.6", features = ["zeroize"] }
+zeroize = "1"
+sha2 = "0.11"
 hex = "0.4"
-base64 = "0.22"
-rand = "0.8"
+base64 = "0.23"
+getrandom = "0.4"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 clap = { version = "4", features = ["derive", "env"] }
 anyhow = "1"
 thiserror = "2"
-governor = "0.7"
-rcgen = { version = "0.13", optional = true }
+governor = "0.10"
+rcgen = { version = "0.14", optional = true, default-features = false, features = ["pem", "aws_lc_rs"] }
 # Serves the client-facing listener over TLS (`server.tls`); also used by the
-# fake controller. `-no-provider` because the crate's ring/aws-lc choice is
+# fake controller. `-no-provider` because the crate's TLS provider choice is
 # made once, in tls.rs.
-axum-server = { version = "0.7", features = ["tls-rustls-no-provider"] }
-humantime-serde = "1"
+axum-server = { version = "0.9", features = ["tls-rustls-no-provider"] }
+jiff = { version = "1", default-features = false, features = ["std"] }
 time = { version = "0.3", features = ["std", "parsing", "formatting", "serde-well-known", "macros"] }
-toml_edit = "0.22"
+toml_edit = "0.25"
 arc-swap = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "cache"] }
 
 [dev-dependencies]
-axum-test = "17"
-rcgen = "0.13"
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+axum-test = "21"
+rcgen = { version = "0.14", default-features = false, features = ["pem", "aws_lc_rs"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
 tempfile = "3"
 tokio = { version = "1", features = ["full"] }
 wiremock = "0.6"
 
-# Everyday builds: CI, pull requests, `cargo build --release`, and the branch
-# images. Small (opt-level "z" is both smaller and faster to compile than 2
-# here) but without the LTO link that dominates build time.
+# Optimize the server and its CPU-intensive authentication path for throughput.
 [profile.release]
-opt-level = "z"
+opt-level = 3
 panic = "abort"
 strip = true
 
-# What actually ships. Fat LTO is worth ~2.6 MiB of binary and costs ~30s of
-# link time on every build — a good trade once per release, a bad one per
-# commit. codegen-units = 1 is in for the last 229 KiB; it is nearly free.
+# Tagged releases additionally optimize across crate boundaries.
 [profile.dist]
 inherits = "release"
 lto = true

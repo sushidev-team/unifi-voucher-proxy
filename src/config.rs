@@ -33,10 +33,15 @@ pub struct Config {
     pub attribution: AttributionConfig,
     #[serde(default)]
     pub audit: AuditConfig,
+    #[serde(default)]
+    pub journal: crate::journal::JournalConfig,
     /// Callers allowed through. An empty list is refused at startup — a proxy
     /// that trusts everyone is worse than no proxy.
     #[serde(default)]
     pub tokens: Vec<TokenConfig>,
+    /// Shared app configuration, assigned to tokens by id.
+    #[serde(default)]
+    pub client_profiles: Vec<crate::client_config::ClientProfile>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -52,6 +57,9 @@ pub struct ServerConfig {
     /// key to make the listener itself speak HTTPS.
     #[serde(default)]
     pub tls: Option<ServerTlsConfig>,
+    /// Explicit exception only for a private transport behind a TLS terminator.
+    #[serde(default)]
+    pub behind_https_proxy: bool,
     /// Origins allowed to call this proxy from a browser, e.g.
     /// `["https://vouchers.example.com"]`. `["*"]` allows any origin.
     ///
@@ -61,7 +69,7 @@ pub struct ServerConfig {
     #[serde(default)]
     pub cors_allowed_origins: Vec<String>,
     /// How long an upstream call may take before the proxy gives up.
-    #[serde(default = "default_timeout", with = "humantime_serde")]
+    #[serde(default = "default_timeout", deserialize_with = "parse_timeout")]
     pub upstream_timeout: Duration,
     /// Largest request body accepted from a client, in bytes.
     #[serde(default = "default_body_limit")]
@@ -96,6 +104,9 @@ pub struct ServerTlsConfig {
     pub cert_file: PathBuf,
     /// PEM file with the matching private key.
     pub key_file: PathBuf,
+    /// When present, require a client certificate from this dedicated device CA.
+    #[serde(default)]
+    pub client_ca_file: Option<PathBuf>,
 }
 
 /// Ties created vouchers back to the token that created them.
@@ -122,6 +133,12 @@ pub struct AuditConfig {
     /// months ago" is the question this proxy exists to answer.
     #[serde(default)]
     pub file: Option<PathBuf>,
+    /// Persist audit events for SQL queries. Independent of the JSONL sink.
+    #[serde(default)]
+    pub sqlite: Option<PathBuf>,
+    /// Optional cleanup for the SQLite event history only.
+    #[serde(default)]
+    pub retention_days: Option<u16>,
     /// Rotate the audit file once it exceeds this many bytes.
     #[serde(default = "default_rotate_max_bytes")]
     pub rotate_max_bytes: u64,
@@ -276,6 +293,9 @@ pub struct Limits {
     /// memory, so a restart or config reload starts the day afresh.
     #[serde(default)]
     pub max_vouchers_per_day: u32,
+    /// Stable SQLite ledger for daily ceilings. Never holds credentials.
+    #[serde(default)]
+    pub quota_sqlite: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -302,6 +322,9 @@ pub struct TokenConfig {
     /// silently point a token at a console it was never meant for.
     #[serde(default)]
     pub controller: Option<String>,
+    /// Id of the shared configuration this token receives.
+    #[serde(default)]
+    pub client_profile: Option<String>,
 
     /// Restrict this token to revoking only vouchers it created itself.
     ///
@@ -412,8 +435,17 @@ impl TokenConfig {
 }
 
 fn default_bind() -> SocketAddr {
-    "0.0.0.0:8080".parse().expect("valid default bind address")
+    "127.0.0.1:8080"
+        .parse()
+        .expect("valid default bind address")
 }
+fn parse_timeout<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
+    let duration = String::deserialize(d)?
+        .parse::<jiff::SignedDuration>()
+        .map_err(serde::de::Error::custom)?;
+    duration.try_into().map_err(serde::de::Error::custom)
+}
+
 fn default_timeout() -> Duration {
     Duration::from_secs(15)
 }
@@ -480,6 +512,8 @@ impl Default for AuditConfig {
     fn default() -> Self {
         Self {
             file: None,
+            sqlite: None,
+            retention_days: None,
             rotate_max_bytes: default_rotate_max_bytes(),
             rotate_keep: default_rotate_keep(),
             webhook: None,
@@ -492,6 +526,7 @@ impl Default for ServerConfig {
         Self {
             bind: default_bind(),
             tls: None,
+            behind_https_proxy: false,
             cors_allowed_origins: Vec::new(),
             upstream_timeout: default_timeout(),
             max_body_bytes: default_body_limit(),
@@ -509,6 +544,7 @@ impl Default for Limits {
             rate_limit_per_minute: default_rate_limit(),
             rate_limit_per_ip_per_minute: default_pre_auth_rate_limit(),
             max_vouchers_per_day: 0,
+            quota_sqlite: None,
         }
     }
 }
@@ -524,19 +560,64 @@ impl Config {
             }
             figment = figment.merge(Toml::file(p));
         }
+        // Moving from [controller] to [[controllers]] must not manufacture a
+        // second, partial [controller] from the legacy key environment variable.
+        // Named api_key_env references still resolve it below when used.
+        let multi_form = figment.find_value("controllers").is_ok();
+        let mut ignored = vec![
+            "LOG",
+            "LOG_FORMAT",
+            "CONFIG",
+            "HEALTHCHECK_URL",
+            "HEALTHCHECK_INSECURE",
+        ];
+        if multi_form {
+            ignored.push("CONTROLLER__API_KEY");
+        }
         let mut config: Config = figment
             // UVP_LOG and UVP_LOG_FORMAT steer tracing, not this struct, and
             // `deny_unknown_fields` would otherwise refuse to start with them set.
-            .merge(
-                Env::prefixed("UVP_")
-                    .split("__")
-                    .ignore(&["LOG", "LOG_FORMAT"]),
-            )
+            .merge(Env::prefixed("UVP_").ignore(&ignored).split("__"))
             .extract()
             .context("invalid configuration")?;
+        if config.limits.quota_sqlite.is_none()
+            && config
+                .tokens
+                .iter()
+                .any(|t| t.effective_max_vouchers_per_day(&config.limits) > 0)
+        {
+            let base = path
+                .context("daily limits require limits.quota_sqlite when no config file is used")?;
+            config.limits.quota_sqlite = Some(base.with_extension("quota.sqlite3"));
+        }
         config.resolve_key_env()?;
         config.validate()?;
         Ok(config)
+    }
+
+    /// Validate an editable document without requiring its deployment secrets.
+    /// Runtime loading still resolves and validates the actual environment.
+    pub fn validate_document(text: &str) -> Result<Self> {
+        let mut cfg: Self = toml::from_str(text).map_err(|_| {
+            anyhow::anyhow!("invalid configuration: check field names and value types")
+        })?;
+        for c in cfg.controller.iter_mut().chain(cfg.controllers.iter_mut()) {
+            if let Some(var) = &c.api_key_env {
+                if var.is_empty()
+                    || !var.bytes().enumerate().all(|(i, b)| {
+                        b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit())
+                    })
+                {
+                    bail!("invalid API key environment variable name");
+                }
+                c.api_key = Secret::new("<provided by deployment environment>");
+            }
+        }
+        cfg.validate()?;
+        for token in &cfg.tokens {
+            crate::auth::load_hash_check(&token.hash)?;
+        }
+        Ok(cfg)
     }
 
     /// Every configured controller, in a stable order: the single `[controller]`
@@ -610,6 +691,9 @@ impl Config {
             bail!("no tokens configured — the proxy would reject every request; add at least one [[tokens]] entry (generate one with `unifi-voucher-proxy hash-token`)");
         }
         for t in &self.tokens {
+            if t.name == "-" || t.name.chars().any(char::is_control) {
+                bail!("token names must be printable and different from the anonymous label '-'");
+            }
             if t.name.trim().is_empty() {
                 bail!("every token needs a non-empty name (it is what shows up in the audit log)");
             }
@@ -654,8 +738,10 @@ impl Config {
             }
         }
 
+        crate::client_config::validate_profiles(self)?;
         self.validate_server()?;
         self.validate_audit()?;
+        self.journal.validate()?;
         Ok(())
     }
 
@@ -690,7 +776,16 @@ impl Config {
     }
 
     fn validate_server(&self) -> Result<()> {
+        if !self.server.bind.ip().is_loopback()
+            && self.server.tls.is_none()
+            && !self.server.behind_https_proxy
+        {
+            bail!("network listeners require server.tls or an isolated transport behind an HTTPS proxy (server.behind_https_proxy)");
+        }
         if let Some(tls) = &self.server.tls {
+            if tls.client_ca_file.as_ref().is_some_and(|p| !p.is_file()) {
+                bail!("server.tls.client_ca_file is not a file");
+            }
             for (what, path) in [("cert_file", &tls.cert_file), ("key_file", &tls.key_file)] {
                 if !path.is_file() {
                     bail!(
@@ -713,6 +808,25 @@ impl Config {
     }
 
     fn validate_audit(&self) -> Result<()> {
+        if let Some(path) = &self.limits.quota_sqlite {
+            crate::audit_sqlite::validate_path(path)?;
+            if self.audit.file.as_ref() == Some(path) || self.audit.sqlite.as_ref() == Some(path) {
+                bail!("limits.quota_sqlite requires a separate database");
+            }
+        }
+        if self
+            .audit
+            .retention_days
+            .is_some_and(|n| !(1..=3650).contains(&n) || self.audit.sqlite.is_none())
+        {
+            bail!("audit.retention_days requires audit.sqlite and 1 to 3650 days");
+        }
+        if let Some(path) = &self.audit.sqlite {
+            crate::audit_sqlite::validate_path(path)?;
+            if self.audit.file.as_ref() == Some(path) {
+                bail!("audit.file and audit.sqlite must use different files");
+            }
+        }
         if self.audit.file.is_some() && self.audit.rotate_max_bytes < 4096 {
             bail!("audit.rotate_max_bytes is below 4096 — rotation that aggressive would spend its time renaming files");
         }

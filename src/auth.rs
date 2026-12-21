@@ -2,12 +2,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
+use argon2::password_hash;
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use password_hash::rand_core::OsRng;
-use password_hash::{PasswordHashString, SaltString};
-use rand::RngCore;
 use sha2::{Digest, Sha256};
 
 use crate::config::TokenConfig;
@@ -19,7 +17,7 @@ const TOKEN_PREFIX: &str = "uvp_";
 /// Mints a fresh client token and its Argon2id hash.
 pub fn generate_token() -> Result<(String, String)> {
     let mut bytes = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    getrandom::fill(&mut bytes)?;
     let token = format!("{TOKEN_PREFIX}{}", URL_SAFE_NO_PAD.encode(bytes));
     let hash = hash_token(&token)?;
     Ok((token, hash))
@@ -80,11 +78,15 @@ pub fn assess_strength(token: &str) -> Result<f64, String> {
 }
 
 pub fn hash_token(token: &str) -> Result<String> {
-    let salt = SaltString::generate(&mut OsRng);
     Ok(Argon2::default()
-        .hash_password(token.as_bytes(), &salt)
-        .map_err(|e| anyhow::anyhow!("failed to hash token: {e}"))?
+        .hash_password(token.as_bytes())
+        .map_err(token_hash_error)?
         .to_string())
+}
+
+/// Keeps the hashing dependency's failure message separate from credentials.
+fn token_hash_error(error: password_hash::Error) -> anyhow::Error {
+    anyhow::anyhow!("failed to hash token: {error}")
 }
 
 /// Verifies presented tokens against the configured Argon2id hashes.
@@ -98,7 +100,7 @@ pub struct Authenticator {
     /// Each token with its hash already parsed. Parsing at construction means a
     /// malformed hash is a startup failure rather than a per-request branch
     /// that can never be exercised or tested.
-    tokens: Vec<(Arc<TokenConfig>, PasswordHashString)>,
+    tokens: Vec<(Arc<TokenConfig>, PasswordHash)>,
     cache: Mutex<HashMap<[u8; 32], usize>>,
 }
 
@@ -107,9 +109,9 @@ impl Authenticator {
         let parsed = tokens
             .iter()
             .map(|t| {
-                let hash = PasswordHash::new(&t.hash)
-                    .map_err(|e| anyhow::anyhow!("token '{}' has an unparsable hash: {e}", t.name))?
-                    .serialize();
+                let hash = PasswordHash::new(&t.hash).map_err(|e| {
+                    anyhow::anyhow!("token '{}' has an unparsable hash: {e}", t.name)
+                })?;
                 Ok((Arc::new(t.clone()), hash))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -119,15 +121,20 @@ impl Authenticator {
         })
     }
 
+    /// A hit never needs a blocking thread or a verification slot.
+    pub(crate) fn cached(&self, presented: &str) -> Option<Arc<TokenConfig>> {
+        let key: [u8; 32] = Sha256::digest(presented.as_bytes()).into();
+        let idx = *self.cache.lock().expect("auth cache poisoned").get(&key)?;
+        Some(self.tokens[idx].0.clone())
+    }
+
     /// Returns the matching token config, or `None` if the value is unknown.
     pub fn authenticate(&self, presented: &str) -> Option<Arc<TokenConfig>> {
         if presented.is_empty() {
             return None;
         }
-        let key: [u8; 32] = Sha256::digest(presented.as_bytes()).into();
-
-        if let Some(&idx) = self.cache.lock().expect("auth cache poisoned").get(&key) {
-            return self.tokens.get(idx).map(|(t, _)| Arc::clone(t));
+        if let Some(token) = self.cached(presented) {
+            return Some(token);
         }
 
         // No early exit: every candidate is checked so the time taken does not
@@ -135,7 +142,7 @@ impl Authenticator {
         let mut found = None;
         for (idx, (_, hash)) in self.tokens.iter().enumerate() {
             if Argon2::default()
-                .verify_password(presented.as_bytes(), &hash.password_hash())
+                .verify_password(presented.as_bytes(), hash)
                 .is_ok()
                 && found.is_none()
             {
@@ -144,6 +151,7 @@ impl Authenticator {
         }
 
         let idx = found?;
+        let key: [u8; 32] = Sha256::digest(presented.as_bytes()).into();
         self.cache
             .lock()
             .expect("auth cache poisoned")
@@ -196,6 +204,18 @@ pub fn load_hash_check(hash: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hashing_failures_keep_the_dependency_reason_without_credentials() {
+        let error = super::token_hash_error(password_hash::Error::PasswordInvalid);
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "failed to hash token: {}",
+                password_hash::Error::PasswordInvalid
+            )
+        );
+    }
+
     use super::*;
     use crate::config::Scope;
 
@@ -210,6 +230,7 @@ mod tests {
             rate_limit_per_minute: None,
             max_vouchers_per_day: None,
             controller: None,
+            client_profile: None,
             revoke_own_only: false,
             expires_at: None,
         }
@@ -257,6 +278,7 @@ mod tests {
     fn accepts_a_reasonable_custom_key() {
         assert!(assess_strength("Kj8#mQp2vN9xL4wR7tZ").is_ok());
         assert!(assess_strength("correct-horse-battery-staple-42").is_ok());
+        assert!(assess_strength("O785U2P103XQ4TNVJZ985").is_ok());
         assert!(assess_strength(&generate_token().unwrap().0).is_ok());
     }
 

@@ -28,7 +28,8 @@ pub struct CorsPolicy {
 }
 
 /// The request headers a browser client needs to be allowed to send.
-const ALLOW_HEADERS: &str = "authorization, content-type, x-api-key, idempotency-key";
+const ALLOW_HEADERS: &str =
+    "authorization, content-type, x-api-key, idempotency-key, x-journal-scope";
 /// The response headers scripts may read beyond the CORS-safelisted set.
 const EXPOSE_HEADERS: &str = "retry-after, idempotent-replay";
 const ALLOW_METHODS: &str = "GET, POST, DELETE, OPTIONS";

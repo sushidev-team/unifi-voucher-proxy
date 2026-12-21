@@ -102,8 +102,9 @@ Two caveats, both firmware-related:
   in `/data/unifi-voucher-proxy/` and expect to re-link it after major
   updates. The community `unifios-utilities` on-boot script is the usual way
   to automate that, at your own risk.
-- If you configure `audit.file`, point it into `/data` too — everything else
-  is ephemeral.
+- If you configure `audit.file` or `audit.sqlite`, point them into `/data` too
+  (for example `/data/unifi-voucher-proxy/audit.sqlite3`). SQLite's parent
+  directory must be writable for its WAL/SHM sidecars. Use local storage.
 
 ## Reaching it
 

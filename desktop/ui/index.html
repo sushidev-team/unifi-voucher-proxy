@@ -1,0 +1,252 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>UniFi Proxy Server</title>
+  <link rel="stylesheet" href="app.css">
+  <script defer src="locales.js"></script>
+  <script defer src="app.js"></script>
+  <script defer src="tools.js"></script>
+</head>
+<body>
+  <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="calendar-icon" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M7 3v4m10-4v4M3 10h18m-14 5h4m2 0h4"/></symbol>
+    <symbol id="shield" viewBox="0 0 24 24"><path d="M12 2 3 6v5q1 7 9 11 8-4 9-11V6Z M8 12l3 3 5-6"/></symbol>
+    <symbol id="grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></symbol>
+    <symbol id="key" viewBox="0 0 24 24"><path d="M14 14a6 6 0 1 0-4-4l-7 7v4h4v-3h3v-3z"/><path d="M16 7h.01"/></symbol>
+    <symbol id="clock" viewBox="0 0 24 24"><path d="M3 11a9 9 0 1 1 1.5 6M3 5v6h6M12 7v5l3 2"/></symbol>
+    <symbol id="settings" viewBox="0 0 24 24"><path d="M4 6h9m5 0h2M4 12h2m5 0h9M4 18h9m5 0h2"/><circle cx="15.5" cy="6" r="2.5"/><circle cx="8.5" cy="12" r="2.5"/><circle cx="15.5" cy="18" r="2.5"/></symbol>
+    <symbol id="play" viewBox="0 0 24 24"><path d="m6 4 14 8-14 8z"/></symbol>
+    <symbol id="stop" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/></symbol>
+    <symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M15 5V4a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h1"/></symbol>
+    <symbol id="activity" viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></symbol>
+    <symbol id="shield" viewBox="0 0 24 24"><path d="m12 2 8 3v6q0 7-8 11-8-4-8-11V5zM12 7v5m0 4h.01"/></symbol>
+    <symbol id="plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+    <symbol id="refresh" viewBox="0 0 24 24"><path d="M20 5v6h-6m6 0a8 8 0 1 0-1.6 6"/></symbol>
+    <symbol id="x" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+  </svg>
+  <header class="wrap bar">
+    <div class="brand"><img src="logo.png" width="56" height="56" alt=""><div><strong>UniFi Proxy Server</strong><small>by sushi.dev</small></div></div>
+    <details id="language">
+      <summary data-label="language"><img class="flag" alt=""><span></span><svg viewBox="0 0 16 16"><path d="m4 6 4 4 4-4"/></svg></summary>
+      <div id="languages"></div>
+    </details>
+  </header>
+  <nav>
+    <button data-tab="home"><svg><use href="#grid"/></svg><span data-i="home"></span></button>
+    <button data-tab="clients"><svg><use href="#key"/></svg><span data-i="tokens"></span></button>
+    <button data-tab="log"><svg><use href="#clock"/></svg><span data-i="log"></span></button>
+    <button data-tab="calendar"><svg><use href="#calendar-icon"/></svg><span data-i="calendar"></span></button>
+    <button data-tab="security"><svg><use href="#shield"/></svg><span data-i="security"></span></button>
+    <button data-tab="diagnostics"><svg><use href="#activity"/></svg><span data-i="diagnostics"></span></button>
+    <button data-tab="config"><svg><use href="#settings"/></svg><span data-i="settings"></span></button>
+  </nav>
+  <main class="wrap">
+    <div id="fault" role="alert" hidden></div>
+    <div class="heading"><h1 id="page-title"></h1>
+      <div class="actions">
+        <button id="refresh-button" class="icon" data-label="refresh"><svg><use href="#refresh"/></svg></button>
+        <button id="create" class="primary"><svg><use href="#plus"/></svg><span data-i="newToken"></span></button>
+      </div>
+    </div>
+    <section id="home">
+      <article id="guide" class="panel" hidden>
+        <div class="bar"><span class="eyebrow"><span id="guide-number"></span><span data-i="mcpGuide"></span></span>
+          <button id="skip-guide" class="link" data-i="onboardingSkip"></button>
+        </div>
+        <progress value="1" max="4" id="progress" data-label="mcpGuide"></progress>
+        <div aria-live="polite">
+          <h2 id="guide-title"></h2>
+          <p id="guide-detail"></p>
+          <p id="guide-help"></p>
+        </div>
+        <div class="actions">
+          <button id="guide-action" class="primary"></button>
+          <button id="find-proxy" data-i="findProxy"></button>
+        </div>
+        <div id="discovery" role="status" hidden></div>
+      </article>
+      <article class="panel hero">
+        <div>
+          <div class="eyebrow"><i id="dot"></i><span data-i="service"></span></div>
+          <h2 id="service">…</h2>
+          <div class="address"><span id="endpoint"></span><button id="copy-endpoint" class="icon" data-label="copy"><svg><use href="#copy"/></svg></button></div>
+        </div>
+        <div class="actions">
+          <button id="probe" hidden data-i="test"></button>
+          <button class="link" id="setup-proxy" hidden></button>
+          <button id="toggle" disabled>…</button>
+        </div>
+      </article>
+      <div class="stats">
+        <article class="panel"><div class="badge"><svg><use href="#key"/></svg></div><div><span data-i="tokens"></span><strong id="total">–</strong></div></article>
+        <article class="panel"><div class="badge teal"><svg><use href="#activity"/></svg></div><div><span data-i="requests"></span> · 24 h<strong id="requests">–</strong></div></article>
+        <article class="panel"><div class="badge orange"><svg><use href="#shield"/></svg></div><div><span data-i="errors"></span> · 24 h<strong id="failures">–</strong></div></article>
+      </div>
+      <article class="panel">
+        <div class="panelhead"><h2 data-i="recent"></h2><button class="link" id="see-all"><span data-i="log"></span><svg><use href="#arrow"/></svg></button></div>
+        <div id="recent"></div>
+      </article>
+    </section>
+    <section id="clients" hidden>
+      <article class="panel"><div class="panelhead"><h2 data-i="tokens"></h2><label class="inline"><input id="show-old" type="checkbox"><span data-i="inactive"></span></label></div><div id="token-list"></div></article>
+    </section>
+    <section id="log" hidden>
+      <article class="panel"><div class="panelhead"><h2 data-i="log"></h2><select id="filter" data-label="token"></select></div>
+        <div id="history"></div><div id="pager"><button id="previous" data-i="newer"></button><button id="next" data-i="older"></button></div>
+      </article>
+    </section>
+    <section id="calendar" hidden>
+      <form class="panel form" id="rules" autocomplete="off">
+        <div class="bar"><h2 data-i="calendar"></h2><button type="button" id="sample" data-i="sample"></button></div>
+        <p data-i="calendarHint"></p>
+        <p data-i="mailHint"></p>
+        <label>iCalendar · .ics<input type="file" id="ics" accept=".ics,text/calendar"></label>
+        <div class="fields">
+          <label><span data-i="location"></span><input id="location" required maxlength="128" placeholder="Office"></label>
+          <label>E-Mail · @<input id="domain" required placeholder="example.org"></label>
+          <label><span data-i="site"></span> · ID<input id="cal-site" required value="default" maxlength="128"></label>
+          <label><span data-i="maxGuests"></span><input id="max-guests" required type="number" min="1" max="50" value="10"></label>
+          <label><span data-i="lead"></span><input id="lead" required type="number" min="1" max="1440" value="30"></label>
+          <label><span data-i="valid"></span> · min<input id="cal-minutes" required type="number" min="1" max="43200" value="120"></label>
+        </div>
+        <label class="inline"><input id="accepted" checked type="checkbox"><span data-i="accepted"></span></label>
+        <button id="review" class="primary" data-i="preview"></button>
+      </form>
+      <article id="review-panel" class="panel" hidden>
+        <div class="panelhead"><h2 data-i="preview"></h2><span id="preview-count" class="pill"></span></div>
+        <div id="preview-rows" aria-live="polite"></div>
+      </article>
+      <form id="schedule" class="panel form" autocomplete="off" hidden>
+        <h2 data-i="email"></h2>
+        <p>SMTP · TLS · 465</p>
+        <div class="fields">
+          <label>SMTP<input id="smtp" required placeholder="smtp.example.org"></label>
+          <label><span data-i="sender"></span><input id="sender" type="email" required></label>
+          <label>SMTP · <span data-i="name"></span><input id="smtp-user" required></label>
+          <label>SMTP · <span data-i="password"></span><input id="smtp-pass" type="password" required autocomplete="new-password"></label>
+          <label>WiFi · SSID<input id="ssid" required></label>
+          <label><span data-i="token"></span> · <span data-i="voucherCreate"></span><input id="mail-token" type="password" required autocomplete="new-password"></label>
+        </div>
+        <label class="inline"><input id="consent" type="checkbox" required><span data-i="activate"></span></label>
+        <button id="activate" class="primary" data-i="activate"></button>
+      </form>
+      <article class="panel">
+        <div class="panelhead"><h2 data-i="email"></h2><button id="disarm" data-i="disarm" hidden></button></div>
+        <div id="jobs"></div>
+      </article>
+    </section>
+    <section id="security" hidden>
+      <article class="panel form"><h2 data-i="status"></h2><p id="protection"></p><p id="expiring"></p></article>
+      <form id="security-form" class="panel form">
+        <h2 data-i="security"></h2><p data-i="stopFirst" id="security-locked"></p>
+        <fieldset id="secure-fields">
+          <label><span data-i="service"></span><select id="mode">
+            <option value="local" data-i="local"></option><option value="private">LAN · HTTPS</option><option value="enterprise">Enterprise · HTTPS + mTLS</option>
+          </select></label>
+          <fieldset id="tls-fields" hidden disabled>
+            <label>LAN · IPv4<input id="lan-ip" required placeholder="192.168.1.12"></label>
+            <label>TLS · PEM<input id="cert-file" required placeholder="/etc/ssl/server.pem"></label>
+            <label>TLS · <span data-i="key"></span> · PEM<input id="key-file" required placeholder="/etc/ssl/private/server.key"></label>
+            <label id="ca-field">mTLS · Client CA · PEM<input id="ca-file" required placeholder="/etc/ssl/clients.pem"></label>
+          </fieldset>
+          <label><span data-i="log"></span> · <span data-i="days"></span><input id="retention" type="number" min="1" max="3650"></label>
+          <button class="primary" data-i="save"></button>
+        </fieldset>
+      </form>
+    </section>
+    <section id="diagnostics" hidden>
+      <article class="panel">
+        <div class="panelhead"><h2 id="test-title"></h2><button class="primary" id="diagnose"><svg><use href="#play"/></svg><span data-i="diagnostics"></span></button></div>
+        <div id="results" role="status"></div>
+      </article>
+      <article class="panel form bar">
+        <h2><span data-i="opens"></span> · 24 h</h2>
+        <span><span data-i="local"></span> · <strong id="open-count"></strong></span>
+      </article>
+      <article class="panel form">
+        <h2>Prometheus</h2><p data-i="local"></p>
+        <code id="metrics-url"></code>
+        <div class="actions"><button id="copy-metrics" data-i="copy"></button><button id="monitor-config" data-i="settings"></button></div>
+      </article>
+    </section>
+    <section id="config" hidden>
+      <article class="panel form bar"><h2 data-i="setup"></h2><button id="restart-guide" data-i="mcpGuide"></button></article>
+      <article class="panel form">
+        <div class="bar"><h2 id="build-version"></h2><button id="check-update" data-i="updates"></button></div>
+        <p id="update-result" role="status">cloud.getvouchers.app</p>
+        <button class="primary" id="install-update" hidden data-i="install"></button>
+      </article>
+      <form class="panel form" id="settings-form" autocomplete="off">
+        <h2>UniFi Controller</h2>
+        <p id="key-guide" hidden><span data-i="onboarding3Step1"></span> → <span data-i="onboarding3Step2"></span></p>
+        <p id="locked" data-i="stopFirst"></p>
+        <fieldset id="connection">
+          <label><span data-i="address"></span> · HTTPS<input required id="host" placeholder="https://unifi.example.org" maxlength="255"></label>
+          <label>UniFi <span data-i="key"></span><input id="api-key" type="password" maxlength="1024" autocomplete="new-password"></label>
+          <label><span data-i="pin"></span> · SHA-256<input id="pin" maxlength="128" spellcheck="false" data-optional></label>
+          <div class="fields">
+            <label>Proxy · <span data-i="port"></span><input id="port" type="number" min="1024" max="65535" required></label>
+            <label>Prometheus · <span data-i="port"></span><input id="metrics" type="number" min="1024" max="65535" data-optional></label>
+          </div>
+          <p id="port-hint" role="status" hidden></p>
+          <small>Prometheus · 127.0.0.1 · <span data-i="local"></span></small>
+          <button class="primary" data-i="save"></button>
+        </fieldset>
+      </form>
+      <article class="panel form">
+        <h2 data-i="service"></h2>
+        <label class="inline"><input id="login" type="checkbox"><span data-i="login"></span></label>
+      </article>
+    </section>
+    <footer><span id="version"></span><span id="checked"></span></footer>
+  </main>
+  <dialog id="new-client">
+    <form class="form" id="client-form" autocomplete="off">
+      <div class="dialoghead"><h2 data-i="newToken"></h2><button class="icon close" type="button" data-label="cancel"><svg><use href="#x"/></svg></button></div>
+      <p id="grant-hint" hidden><span data-i="reception"></span><br><span data-i="rights"></span> → <span data-i="voucherCreate"></span></p>
+      <label><span data-i="name"></span><input id="name" required maxlength="64" pattern="[A-Za-z0-9._ \-]+" placeholder="iPad-01" autofocus></label>
+      <label><span data-i="site"></span> · ID<input id="sites" required placeholder="default, guest"></label>
+      <small data-i="sitesHint"></small>
+      <fieldset class="scopes">
+        <legend data-i="rights"></legend>
+        <label><input name="scope" type="checkbox" value="sites:read" checked><span data-right="sites:read"></span></label>
+        <label><input name="scope" type="checkbox" value="vouchers:read" checked><span data-right="vouchers:read"></span></label>
+        <label><input name="scope" type="checkbox" value="vouchers:create"><span data-right="vouchers:create"></span></label>
+        <label><input name="scope" type="checkbox" value="vouchers:revoke"><span data-right="vouchers:revoke"></span></label>
+      </fieldset>
+      <label><span data-i="valid"></span><select id="days"></select></label>
+      <details id="policy"><summary data-i="limits"></summary>
+        <div class="fields">
+          <label><span data-i="vouchers"></span> / 24 h<input id="daily" type="number" min="1" max="100000"></label>
+          <label><span data-i="vouchers"></span> / API<input id="batch" type="number" min="1" max="10"></label>
+          <label><span data-i="valid"></span> · min<input id="minutes" type="number" min="1" max="43200"></label>
+          <label><span data-i="requests"></span> / min<input id="rate" type="number" min="1" max="60"></label>
+        </div>
+        <label class="inline"><input type="checkbox" id="own"><span data-i="own"></span></label>
+        <label class="inline"><input type="checkbox" id="renew"><span data-i="renew"></span></label>
+      </details>
+      <button class="primary" data-i="create"></button>
+    </form>
+  </dialog>
+  <dialog id="rotate-dialog"><form class="form" id="rotate-form">
+    <h2 data-i="rotate"></h2><p id="rotate-name"></p>
+    <label><span data-i="days"></span><input type="number" id="rotate-days" min="1" max="365" value="30" required></label>
+    <div class="actions"><button type="button" class="close" data-i="cancel"></button><button class="danger" data-i="rotate"></button></div>
+  </form></dialog>
+  <dialog id="issued">
+    <div class="form"><h2 data-i="newToken"></h2><p data-i="once"></p>
+      <code id="value"></code>
+      <div class="actions"><button id="copy-token"><svg><use href="#copy"/></svg><span data-i="copyToken"></span></button><button class="primary close" data-i="ok"></button></div>
+    </div>
+  </dialog>
+  <dialog id="confirm">
+    <div class="form"><h2 data-i="access"></h2><p id="warning"></p>
+      <div class="actions"><button class="close" data-i="cancel"></button><button id="revoke" class="danger" data-i="revoke"></button></div>
+    </div>
+  </dialog>
+  <div id="toast" role="status" hidden></div>
+</body>
+</html>

@@ -1,0 +1,359 @@
+name: Proxy Server release
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: proxy-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  UVP_UPDATE_PUBLIC_KEY: ${{ vars.UVP_UPDATE_PUBLIC_KEY }}
+
+jobs:
+  gate:
+    if: >-
+      github.repository == 'sushidev-team/unifi-voucher-proxy' &&
+      github.event.release.draft == false && github.event.release.prerelease == false &&
+      startsWith(github.ref, 'refs/tags/desktop-v')
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.validate.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - &current-release
+        name: Recheck published release and tag after approval
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ github.event.release.id }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^desktop-v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME" --jq 'select(.draft == false and .prerelease == false and .immutable != true) | .id')" = "$RELEASE_ID"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA"
+      - id: validate
+        name: Require exact desktop version, published release and main ancestry
+        run: |
+          set -euo pipefail
+          version=$(node desktop/scripts/release.mjs version)
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse "refs/tags/desktop-v$version^{commit}")" = "$GITHUB_SHA"
+          git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - run: npm --prefix desktop run test:release
+
+  # No credentials or restored dependency caches in the compilation jobs.
+  build:
+    needs: gate
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { system: windows, arch: x86_64, runner: windows-latest, target: x86_64-pc-windows-msvc }
+          - { system: windows, arch: aarch64, runner: windows-latest, target: aarch64-pc-windows-msvc }
+          - { system: darwin, arch: x86_64, runner: macos-latest, target: x86_64-apple-darwin }
+          - { system: darwin, arch: aarch64, runner: macos-latest, target: aarch64-apple-darwin }
+          - { system: linux, arch: x86_64, runner: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    env:
+      TARGET: ${{ matrix.target }}
+      ARCH: ${{ matrix.arch }}
+      VERSION: ${{ needs.gate.outputs.version }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libdbus-1-dev librsvg2-dev patchelf libxdo-dev libfuse2t64
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: cargo test --locked
+      - run: npm test
+      - name: Build unsigned application
+        run: |
+          set -euo pipefail
+          mkdir out
+          dir="target/$TARGET/release"
+          case "$RUNNER_OS" in
+            Windows)
+              npm run build -- --target "$TARGET" --no-bundle -- --locked
+              cp "$dir/unifi-proxy-server.exe" out/
+              ;;
+            macOS)
+              npm run build -- --target "$TARGET" --bundles app -- --locked
+              ditto -c -k --keepParent "$dir/bundle/macos/UniFi Proxy Server.app" out/app.zip
+              ;;
+            Linux)
+              npm run build -- --target "$TARGET" --bundles deb,appimage -- --locked
+              cp "$dir"/bundle/appimage/*.AppImage "out/unifi-proxy-server-linux-$ARCH-$VERSION.AppImage"
+              cp "$dir"/bundle/deb/*.deb "out/unifi-proxy-server-linux-$ARCH-$VERSION.deb"
+              ;;
+          esac
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ matrix.system == 'linux' && 'package-linux' || format('unsigned-{0}-{1}', matrix.system, matrix.arch) }}
+          path: desktop/out/
+          retention-days: 3
+          if-no-files-found: error
+
+  sign-windows-app:
+    needs: [gate, build]
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      matrix:
+        arch: [x86_64, aarch64]
+    uses: ./.github/workflows/windows-sign.yml
+    with:
+      source: unsigned-windows-${{ matrix.arch }}
+      destination: binary-${{ matrix.arch }}
+
+  windows-installer:
+    needs: [gate, sign-windows-app]
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        arch: [x86_64, aarch64]
+    env:
+      TARGET: ${{ matrix.arch }}-pc-windows-msvc
+      ARCH: ${{ matrix.arch }}
+      VERSION: ${{ needs.gate.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: ${{ env.TARGET }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: binary-${{ matrix.arch }}
+          path: desktop/target/${{ env.TARGET }}/release
+      - name: Bundle already signed binary without rewriting it
+        working-directory: desktop
+        shell: pwsh
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          if ($LASTEXITCODE) { exit 1 }
+          $dir = "target/$env:TARGET/release"
+          $binary = "$dir/unifi-proxy-server.exe"
+          if ((Get-AuthenticodeSignature $binary).Status -ne 'Valid') { throw 'Unsigned app' }
+          $before = (Get-FileHash $binary).Hash
+          npm run tauri -- bundle --ci --target $env:TARGET --bundles nsis --no-sign --no-binary-patching
+          if ($LASTEXITCODE -or (Get-FileHash $binary).Hash -ne $before) { throw 'Packaging failed or altered the executable' }
+          $installer = @(Get-ChildItem "$dir/bundle/nsis/*.exe")
+          if ($installer.Count -ne 1) { throw 'Expected one installer' }
+          New-Item out -ItemType Directory
+          Copy-Item $installer[0].FullName "out/unifi-proxy-server-windows-$env:ARCH-$env:VERSION.exe"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: installer-${{ matrix.arch }}
+          path: desktop/out/*.exe
+          retention-days: 3
+          if-no-files-found: error
+
+  sign-windows-installer:
+    needs: windows-installer
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      matrix:
+        arch: [x86_64, aarch64]
+    uses: ./.github/workflows/windows-sign.yml
+    with:
+      source: installer-${{ matrix.arch }}
+      destination: package-windows-${{ matrix.arch }}
+
+  sign-mac:
+    needs: [gate, build]
+    environment: proxy-apple
+    runs-on: macos-latest
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        arch: [aarch64, x86_64]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: unsigned-darwin-${{ matrix.arch }}
+          path: incoming
+      - run: ditto -x -k incoming/app.zip .
+      - *current-release
+      - name: Developer ID, notarization and stapling
+        env:
+          VERSION: ${{ needs.gate.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+          APPLE_TEAM: ${{ vars.APPLE_TEAM }}
+          ASC_ISSUER: ${{ vars.ASC_ISSUER }}
+          ASC_KEY_ID: ${{ vars.ASC_KEY_ID }}
+          ASC_KEY_BASE64: ${{ secrets.PROXY_ASC_KEY_BASE64 }}
+          MAC_P12: ${{ secrets.PROXY_MAC_P12 }}
+          MAC_P12_PASSWORD: ${{ secrets.PROXY_MAC_P12_PASSWORD }}
+        run: bash desktop/scripts/sign-macos.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: package-darwin-${{ matrix.arch }}
+          path: packages/*.app.tar.gz
+          retention-days: 3
+          if-no-files-found: error
+
+  sign-updates:
+    needs: [gate, build, sign-windows-installer, sign-mac]
+    environment: proxy-updater
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y minisign
+          npm --prefix desktop ci --ignore-scripts --no-audit --no-fund
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: package-*
+          merge-multiple: true
+          path: packages
+      - *current-release
+      - name: Sign the six final files
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.PROXY_TAURI_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.PROXY_TAURI_PRIVATE_KEY_PASSWORD }}
+        run: node desktop/scripts/sign-release.mjs
+      - name: Verify and stage the five in-app updates
+        run: |
+          node desktop/scripts/release.mjs verify
+          node --input-type=module <<'JS'
+          import {packages} from './desktop/scripts/release.mjs';
+          import {execFileSync} from 'node:child_process';
+          const rows = packages.filter(p => p.format !== 'deb').map(p => [p.target,p.arch,'signed',p.file].join('/'));
+          execFileSync(process.execPath,['desktop/scripts/catalog.mjs','cloud',...rows],{stdio:'inherit'});
+          JS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: cloud-updates-${{ needs.gate.outputs.version }}
+          path: cloud/
+          retention-days: 14
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: signed-release
+          path: signed/
+          retention-days: 7
+          if-no-files-found: error
+
+  fairu:
+    needs: [gate, sign-updates]
+    environment: proxy-fairu
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - run: sudo apt-get update && sudo apt-get install -y minisign
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: signed-release
+          path: signed
+      - *current-release
+      - id: fairu
+        uses: 1password/load-secrets-action@55bb48c218ea7595f76ba4566718d9d09d9ab9c8 # v5
+        with:
+          export-env: false
+        env:
+          OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.PROXY_FAIRU_OP_TOKEN }}
+          FAIRU_TENANT_ID: ${{ vars.FAIRU_TENANT_ID_REF }}
+          FAIRU_TENANT_SECRET: ${{ vars.FAIRU_TENANT_SECRET_REF }}
+      - name: Verify signatures, upload to Fairu and verify public files
+        env:
+          FAIRU_TENANT_ID: ${{ steps.fairu.outputs.FAIRU_TENANT_ID }}
+          FAIRU_TENANT_SECRET: ${{ steps.fairu.outputs.FAIRU_TENANT_SECRET }}
+        run: node desktop/scripts/fairu.mjs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: public-metadata
+          path: public-release/
+          retention-days: 7
+          if-no-files-found: error
+
+  publish:
+    needs: [gate, fairu]
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: public-metadata
+          path: public
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: signed-release
+          path: signed
+      - name: Attach public metadata to the same published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.gate.outputs.version }}
+        run: |
+          set -euo pipefail
+          tag="desktop-v$VERSION"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" --jq 'select(.draft == false and .prerelease == false) | .id')" = "$(jq -r '.release.id' "$GITHUB_EVENT_PATH")"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)" = "$GITHUB_SHA"
+          gh release view "$tag" -R "$GITHUB_REPOSITORY" --json body --jq .body > notes.md
+          printf '\n' >> notes.md
+          cat public/links.md >> notes.md
+          gh release upload "$tag" -R "$GITHUB_REPOSITORY" public/SHA256SUMS public/proxy-update.pub signed/*.sig
+          gh release edit "$tag" -R "$GITHUB_REPOSITORY" --notes-file notes.md
+          gh release upload "$tag" -R "$GITHUB_REPOSITORY" public/proxy-downloads.json
+          cat public/links.md >> "$GITHUB_STEP_SUMMARY"

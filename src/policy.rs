@@ -91,8 +91,7 @@ impl CreateVoucherRequest {
     }
 
     pub fn to_upstream_body(&self) -> ProxyResult<Value> {
-        serde_json::to_value(self)
-            .map_err(|e| ProxyError::Internal(anyhow::anyhow!("failed to re-encode body: {e}")))
+        serde_json::to_value(self).map_err(body_encoding_error)
     }
 
     /// Prefixes the voucher name with the creating token's stamp.
@@ -106,6 +105,10 @@ impl CreateVoucherRequest {
     }
 }
 
+fn body_encoding_error(error: serde_json::Error) -> ProxyError {
+    ProxyError::Internal(anyhow::anyhow!("failed to re-encode body: {error}"))
+}
+
 /// The attribution prefix a token leaves on vouchers it creates.
 ///
 /// The trailing space matters: it makes `[reception] Guest` readable, and a
@@ -117,6 +120,16 @@ pub fn stamp_prefix(token_name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn encoding_failures_remain_internal_errors() {
+        let unsupported = std::collections::BTreeMap::from([((1, 2), 3)]);
+        let dependency_error = serde_json::to_value(unsupported).unwrap_err();
+        let error = super::body_encoding_error(dependency_error);
+        assert_eq!(error.kind(), "internal");
+        assert_eq!(error.status().as_u16(), 500);
+        assert!(format!("{error:?}").contains("failed to re-encode body"));
+    }
+
     use super::*;
     use serde_json::json;
 

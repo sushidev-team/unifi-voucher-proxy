@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Live end-to-end check of unifi-voucher-proxy against the real controller.
-# Requires UVP_CONTROLLER__API_KEY in the environment. Prints no secrets.
+# End-to-end check with a local, ephemeral TLS controller and test credentials.
 set -uo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -139,7 +138,7 @@ import sys,json
 d=json.load(sys.stdin)
 rows = d.get("vouchers") or d.get("data") or []
 print(rows[0]["id"] if rows else "")' 2>/dev/null)
-[ -n "$VID" ] && ok "created a real voucher through the proxy" \
+[ -n "$VID" ] && ok "created a voucher through the proxy" \
               || bad "creating a voucher" "$(echo "$CREATED" | head -c 160)"
 
 LISTED=$(body -H "X-API-KEY: $TOKEN" "$API/sites/$SITE/hotspot/vouchers")

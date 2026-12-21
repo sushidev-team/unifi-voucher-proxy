@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>GetVouchers · UniFi setup simulator</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;color:#142844;background:#f4f7fc;font:16px/1.48 system-ui,sans-serif}
+header,nav,footer,.row{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+header{background:#fff;border-bottom:1px solid #dfe6f3;padding:16px 4%;font-size:19px;letter-spacing:-.4px}
+header span:first-child{background:#1368e8;color:white;border-radius:12px;padding:4px 11px;font-weight:700}
+header b{margin-right:auto}header a,small{font-size:14px;color:#527094;letter-spacing:0}
+small{font-weight:600}header small{background:#ebe7ff;color:#5435aa;border-radius:14px;padding:4px 12px}
+.wrap{max-width:920px;margin:32px auto;padding:0 20px}
+nav{margin:20px 0;color:#53698c;font-size:15px}nav b{color:#0f5ad2}
+section{display:grid;grid-template-columns:26% auto;background:white;border-radius:20px;border:1px solid #dce5f4;overflow:hidden;box-shadow:0 8px 26px #16275209}
+aside{background:#fbfcff;border-right:1px solid #e1e9f4;padding:22px 14px}aside div,aside small{display:block;padding:11px 15px;border-radius:9px}
+.active{color:#075dcc;background:#e6f0ff;font-weight:650}main{padding:30px 34px;min-width:0}
+h1{font-size:27px;line-height:1.2;letter-spacing:-.8px;margin:0 0 7px}
+p{margin:6px 0 22px;color:#506989}
+fieldset{border:0;padding:0;margin:20px 0;min-height:145px}
+label{display:flex;align-items:center;gap:11px;padding:12px 0;cursor:pointer}
+input{accent-color:#076bea;width:20px;height:20px;margin:0}output{display:block;background:#f2f6fc;padding:14px 18px;font:600 17px/1.55 ui-monospace,monospace;border-radius:9px;margin:6px 0 15px;overflow-wrap:anywhere}
+footer{justify-content:space-between;border-top:1px solid #e7ecf6;padding-top:20px}
+button{background:#1063de;border:none;border-radius:11px;padding:13px 20px;color:white;font:600 15px system-ui;cursor:pointer}
+button:disabled{background:#dae4f6;color:#4b617c;cursor:default}
+button:hover:enabled{background:#084cab}
+.ok{border-radius:8px;color:#07695e;background:#dbf8ed;font-weight:600;padding:10px 14px}
+@media(max-width:680px){section{display:block}aside{display:none}header{gap:7px}.wrap{margin:10px auto}main{padding:22px}nav{gap:6px}}
+</style>
+<header><span>U</span><b>Seehaus · Network</b><a href="/">Guest demo</a><small>SIMULATOR · OFFLINE</small></header>
+<div class="wrap"><nav id="path"></nav><section><aside><small>NETWORK</small><div>WiFi</div><div>Clients</div><div>Integrations</div><div>Control Plane</div><div>Hotspot</div></aside>
+<main><h1></h1><p id="note"></p><form><fieldset></fieldset><footer><small id="progress"></small><button></button></footer></form></main></section></div>
+<script>
+const $=s=>document.querySelector(s);
+const choice=(s,type="checkbox")=>'<label><input required name="choice" type="'+type+'">'+s+'</label>';
+const screens=[
+ ['Settings / WiFi / Seehaus Guest','Application','Set up the guest WiFi sign-in page.',choice('Hotspot')+choice('Captive Portal'),'Apply changes'],
+ ['Clients / Hotspot / Landing Page','Authentication Methods','Choose how guests sign in to Seehaus Guest.',choice('Voucher','radio')+'<label><input disabled type="radio">Password</label>','Save'],
+ ['Network / Integrations','Network API','Use the local console to manage guest vouchers.','<div class="ok">Seehaus Guest · Voucher enabled</div><label>Documentation ↗</label><small>Your API Keys</small>','Control Plane'],
+ ['Settings / Control Plane / Integrations','Integrations','Alternative path for consoles with Control Plane.','<div class="row"><small>Updates</small><b class="active">Integrations</b><small>Storage</small></div><label>Network API ↗</label><label>Your API Keys</label>','Your API Keys'],
+ ['Settings / Control Plane / Integrations','Your API Keys','Create a separate local key for this connection.','<small>API Key Name</small><output>WiFi Vouchers</output><small>Site · Seehaus</small>','Create New API Key'],
+ ['Settings / Control Plane / Integrations','Copy Key','Store the key on your proxy. Never give it to guests.','<small>WiFi Vouchers · Demo key</small><output>••••••••••••••••••••</output><small>Shown once · This example uses a simulated key.</small>','Use demo key'],
+ ['Clients / Hotspot / Vouchers','Create a voucher','Test the connection to the local simulator.','<small>Seehaus Guest</small><output>1 guest · 120 minutes</output><small>Integration API · POST /hotspot/vouchers</small>','Create voucher'],
+ ['Clients / Hotspot / Vouchers','Guest WiFi code','The test controller created this voucher.','<small>Seehaus Guest</small><output id="code"></output><div class="ok">1 guest · 120 minutes · Ready</div>','Start again']
+];
+let index=0, code='';
+function show(){
+ const [path,title,note,body,action]=screens[index];
+ $('#path').replaceChildren();
+ for(const part of path.split(' / ')){
+   if($('#path').childElementCount)$('#path').append('›');
+   const el=document.createElement('span');el.textContent=part;$('#path').append(el);
+ }
+ document.querySelectorAll('aside div').forEach(el=>el.classList.toggle('active',el.textContent===path.split(' / ')[1]));
+ $('h1').textContent=title;$('#note').textContent=note;$('fieldset').innerHTML=body;
+ if($('#code'))$('#code').textContent=code.slice(0,5)+'-'+code.slice(5);
+ $('#progress').textContent=(index+1)+' / '+screens.length;$('button').textContent=action;
+ $('button').disabled=!$('form').checkValidity();
+}
+$('form').onchange=()=>$('button').disabled=!$('form').checkValidity();
+$('form').onsubmit=async e=>{
+ e.preventDefault();
+ if(index===6){
+   $('button').disabled=true;
+   try{
+    const response=await fetch('/setup/voucher',{method:'POST',headers:{'X-Demo-Action':'voucher'}});
+    if(!response.ok)throw Error();
+    code=await response.json();
+   }catch{$('#note').textContent='Test controller unavailable.';$('button').disabled=false;return}
+ }
+ index=(index+1)%screens.length;show();
+};
+show();
+</script>
+</html>

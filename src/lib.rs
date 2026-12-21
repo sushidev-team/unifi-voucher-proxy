@@ -7,12 +7,15 @@
 //! quotas and audit trail.
 
 pub mod audit;
+mod audit_sqlite;
 pub mod auth;
+pub mod client_config;
 pub mod config;
 pub mod cors;
 pub mod error;
 pub mod graphql;
 pub mod idempotency;
+pub mod journal;
 pub mod metrics;
 pub mod model;
 pub mod openapi;
@@ -22,6 +25,7 @@ pub mod ratelimit;
 pub mod ready;
 pub mod routes;
 pub mod secret;
+pub mod setup;
 pub mod state;
 pub mod tls;
 pub mod upstream;

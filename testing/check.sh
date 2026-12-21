@@ -50,14 +50,14 @@ if [ "$FULL" -eq 1 ]; then
   if ! command -v cargo-llvm-cov >/dev/null 2>&1; then
     fail "cargo-llvm-cov is not installed" "cargo install cargo-llvm-cov"
   fi
-  # Same flags as CI, including the 99 floor and the binaries it excludes.
+  # Keep the library coverage requirements in sync with CI.
   cargo llvm-cov --all-features --locked \
     --ignore-filename-regex 'src/main\.rs|src/bin/' \
-    --fail-under-lines 99 \
+    --fail-under-functions 100 --fail-uncovered-functions 0 --fail-under-lines 100 --fail-uncovered-lines 0 \
     --show-missing-lines >/dev/null 2>&1 || {
     cargo llvm-cov --all-features --locked \
       --ignore-filename-regex 'src/main\.rs|src/bin/' \
-      --fail-under-lines 99 \
+      --fail-under-functions 100 --fail-uncovered-functions 0 --fail-under-lines 100 --fail-uncovered-lines 0 \
       --show-missing-lines 2>&1 | tail -12
     fail "coverage below the floor" "cover the lines listed above, or justify the change to the gate"
   }

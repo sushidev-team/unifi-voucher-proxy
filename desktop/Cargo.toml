@@ -1,0 +1,57 @@
+[package]
+name = "unifi-proxy-server"
+version = "0.2.2"
+description = "Local desktop manager and user service for UniFi Voucher Proxy"
+edition = "2024"
+rust-version = "1.97"
+publish = false
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+unifi-voucher-proxy = { path = ".." }
+tauri = { version = "2.13.1", default-features = false, features = ["wry", "compression", "common-controls-v6"] }
+tauri-plugin-updater = { version = "2.14.1", default-features = false, features = ["zip"] }
+semver = "1"
+tower = { version = "0.5", features = ["util"] }
+anyhow = "1"
+axum = "0.8"
+axum-server = { version = "0.9", features = ["tls-rustls-no-provider"] }
+ical = { version = "0.11", default-features = false, features = ["ical"] }
+jiff = "1.1.1"
+lettre = { version = "0.11.26", default-features = false, features = ["builder","smtp-transport","rustls","aws-lc-rs","webpki-roots"] }
+sha2 = "0.11"
+dirs = "7"
+keyring-core = "1"
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+time = { version = "0.3", features = ["formatting", "parsing"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net"] }
+url = "2"
+reqwest = { version = "0.13", default-features = false, features = ["stream"] }
+mdns-sd = { version = "0.23.1", default-features = false, features = ["async"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+plist = "1"
+apple-native-keyring-store = { version = "1", features = ["keychain"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-registry = "0.6"
+windows-native-keyring-store = "1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+dbus-secret-service-keyring-store = { version = "1", features = ["crypto-rust"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

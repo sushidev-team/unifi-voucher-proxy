@@ -2,6 +2,12 @@
 
 For https://getvouchers.app
 
+[UniFi Proxy Server for Windows, macOS and Linux](docs/desktop.md) provides
+a guided Tauri setup in 28 languages, a per-user Rust service, native credential
+storage, token management, searchable SQLite history, local diagnostics, optional
+Prometheus metrics and manual checks for signed GetVouchers updates. Its listener is
+loopback-only. CLI, Docker, and gateway deployments work independently.
+
 **The API-key scope that UniFi does not give you.**
 
 A UniFi Network Integration API key inherits every right of the admin that
@@ -20,7 +26,7 @@ log.
                                     quotas · request policy · audit log
 ```
 
-- **Rust**, no runtime dependencies, ~5 MB `scratch` container — or a single
+- **Rust**, no runtime dependencies, a minimal `scratch` container — or a single
   static binary, small enough to run on the gateway itself.
 - **REST** (drop-in compatible with the UniFi Integration API) **and GraphQL**,
   with an OpenAPI document and SDL served by the proxy itself.
@@ -91,6 +97,52 @@ you point anything at it.
 
 ---
 
+## Guided setup and maintenance
+
+`setup` creates or edits the local TOML file through a terminal assistant:
+
+```sh
+unifi-voucher-proxy setup --config config.toml
+```
+
+Choose listener/TLS, controllers, shared client profiles and individual tokens,
+then limits/audit and review/save. Reusing a controller name, profile id or token
+name edits that entry. Rotate a token's credential or revoke one from the same
+menu. Existing comments and unrelated settings are preserved. Saving validates
+first, backs up an existing file and atomically replaces it; cancel or EOF makes
+no changes. Generated client tokens are displayed only after saving. On Unix,
+new config and backup files have mode 0600; give the service user read access
+before restarting it.
+
+API keys are referenced by environment variable names. Setup can validate an
+offline draft without those secrets; `check-config`, `doctor` and the service
+still require their real values. Saving never reloads, restarts or contacts a
+controller. Run the checks with the service's environment, then explicitly
+reload policy/token/profile changes with SIGHUP, or restart for listener and
+other server settings. Reload resets short-term rate counters and idempotency records. Daily quotas persist.
+
+See [the step-by-step setup guide](https://getvouchers.app/tutorials/set-up-proxy)
+and [the configuration contract](docs/client-configuration.md).
+
+## Shared client configuration
+
+Several tokens can reference one `[[client_profiles]]` entry via
+`client_profile = "reception"`. `GET /proxy/config`, authenticated with that
+token, returns only its assigned profile, effective sites/scopes and creation
+ceilings. The response includes `schemaVersion: 1`, a content-derived `revision`
+and `Cache-Control: no-store`. An unassigned token returns `managed: false`.
+No controller API keys, token hashes, other tokens or other profiles are exposed.
+There is no client-facing configuration-write or administration endpoint.
+
+Profiles carry the interface preference (`standard` or `reception`), default
+site, optional app language and up to six voucher presets. Setting
+`allow_custom_vouchers = false` enforces the preset parameters on the server for
+both REST and GraphQL, including refusal of unconfigured optional bandwidth or
+data limits. Guest names remain free text. UI preferences do not grant scopes;
+token permissions and ceilings remain authoritative. App consumption of these
+new presentation settings requires a compatible client; current app versions
+continue to use their existing interface and local presets.
+
 ## Using it
 
 Point your voucher app at the **proxy** instead of the console, with the
@@ -110,6 +162,7 @@ GET    /proxy/network/integration/v1/sites/{site}/hotspot/vouchers
 POST   /proxy/network/integration/v1/sites/{site}/hotspot/vouchers
 DELETE /proxy/network/integration/v1/sites/{site}/hotspot/vouchers/{id}
 
+GET    /proxy/config    this token's shared client configuration
 GET    /proxy/info      what this token may do
 GET    /openapi.json    this surface as OpenAPI 3.1
 GET    /healthz         liveness, no auth
@@ -120,11 +173,13 @@ Every other path answers `403`, and produces no traffic to your controller at
 all.
 
 `POST …/vouchers` takes an optional `Idempotency-Key` header. Repeating the
-request with the same key and body returns the stored result (marked with
+request with the same token, site, key and effective body returns the stored result (marked with
 `Idempotent-Replay: true`) instead of minting again — which is what you want
 when a reception iPad times out and retries. The same key with a *different*
-body is refused with `422`, and only successful creations are stored, so a
-retry after a 5xx genuinely retries. Browser-based clients work too once their
+body or site is refused with `422`. Concurrent REST and GraphQL retries
+with the same token and key wait for the first attempt. Only successful
+creations are cached. A restart, reload or failure after the controller
+accepted a request can still leave the client uncertain about issuance. Browser-based clients work too once their
 origin is listed in `server.cors_allowed_origins` (off by default).
 
 ### GraphQL
@@ -182,8 +237,10 @@ A token may tighten it, never raise it.
 compromised reception device that politely stays under its rate limit can
 still mint vouchers from open to close, and this is the ceiling that stops it.
 `0` (the default) disables it; a token may tighten it or, when the global is
-off, set its own. Counted in memory, so a restart or reload starts the day
-afresh. `/proxy/info` reports `vouchersRemainingToday` so a UI can warn before
+off, set its own. With a configured daily limit, the server stores usage
+in `limits.quota_sqlite`, by default `config.quota.sqlite3` alongside
+`config.toml`. Use a separate persistent writable path for containers and
+set the path explicitly when configuring exclusively via environment variables. `/proxy/info` reports `vouchersRemainingToday` so a UI can warn before
 the wall.
 
 Every `429` carries a `Retry-After` header (and GraphQL errors a
@@ -202,6 +259,11 @@ untouched.
 It keys on the peer address and deliberately ignores `X-Forwarded-For`, which
 anyone can set. Behind a reverse proxy every client shares one address, so let
 that proxy own this limit and set `0` here.
+
+Cold authentication runs in the blocking pool with at most four concurrent
+Argon2 verifications per server. Additional cold requests receive HTTP 429
+with a one-second retry delay. Cached successes stay available subject to
+ordinary rate limits and expiry. Controller responses are capped at 8 MiB.
 
 ## Tokens
 
@@ -329,16 +391,18 @@ docker compose kill -s HUP unifi-voucher-proxy
 
 ## The audit trail
 
-Every request — allowed, refused, or anonymous probe — is one structured line
-on the `audit` log target. That has a weakness: container log rotation eats
-stdout months before anyone asks "what did that app do in March". Two optional
-sinks close it:
+Voucher operations, policy refusals, authentication failures and blocked-path
+probes produce structured events on the `audit` log target. Optional JSONL,
+SQLite and webhook sinks retain or forward the same sanitized event fields.
+This makes it possible to review activity after container stdout has rotated.
+Health/configuration/metadata reads do not each produce an audit event.
 
 ```toml
 [audit]
 file = "/var/log/unifi-voucher-proxy/audit.jsonl"   # one JSON object per line
 rotate_max_bytes = 33554432                          # rotate at 32 MiB
 rotate_keep = 3                                      # audit.jsonl.1 … .3
+sqlite = "/var/log/unifi-voucher-proxy/audit.sqlite3" # independent of JSONL
 
 [audit.webhook]
 url = "https://alerts.example.com/hooks/uvp"
@@ -349,11 +413,82 @@ authentication, throttling, exhausted quotas, unreachable controllers, and
 certificate pin mismatches, which are the one event you want told about rather
 than grepped for. Posts are rate-limited (`max_per_minute`, default 30), so a
 flood of failed logins cannot become a flood of outbound requests; what the
-limit drops is counted and logged. Neither sink ever carries a token value or
-the controller key — same rule as the log stream.
+limit drops is counted and logged. All sinks exclude raw client tokens,
+controller keys, voucher codes, guest labels and request bodies.
 
-In the container, remember the audit file needs a writable volume: the image
-runs read-only by design.
+### SQLite storage and analysis
+
+Set `audit.sqlite` to a dedicated database file, or set
+`UVP_AUDIT__SQLITE=/path/to/audit.sqlite3`. Guided setup exposes the same path in
+**7 Limits/audit**, independently of the JSONL option; `-` disables SQLite.
+Review/save, then reload with SIGHUP or restart. Existing databases retain
+their rows, including across restarts. Switching the path writes future events
+to the new file; earlier rows remain in the original file.
+
+The parent directory must already exist and be writable by the service user.
+New files have mode 0600 on Unix. Empty/in-memory paths, symlinks, Unix hard
+links, unrelated databases and unsupported schema versions are refused. JSONL
+and SQLite must use separate files. If opening a configured database fails,
+startup/reload fails; an invalid reload keeps the previous working state.
+
+Schema 1 uses the `audit_events` table:
+
+| Column | Meaning |
+|--------|---------|
+| `id` | Event row id. |
+| `ts` | UTC RFC3339 timestamp. |
+| `token` | Configured token label, or `-` for an unidentified caller. |
+| `action` | REST operation name, `graphql` document event, or rejected path. |
+| `controller`, `site`, `target` | Routing context and target id when available. |
+| `count` | Requested voucher count when available. |
+| `status`, `outcome` | Reported operation result. |
+| `elapsed_ms` | Operation latency, when available. |
+
+Indexes support time, token/time, controller/time and outcome/time queries.
+SQL inserts use bound parameters. The database has an application id and
+schema version so an unrelated file is not silently reused. SQLite is bundled
+in the binary. Building from source needs Rust 1.97+, a C/C++ toolchain,
+CMake and Perl. The running proxy needs no installed SQLite library.
+
+For an event summary by UTC day, staff/device token and operation, query from
+the host or a separate analysis tool with access to the database directory:
+
+```sh
+sqlite3 -readonly -header -csv /var/log/unifi-voucher-proxy/audit.sqlite3 "
+SELECT date(ts) AS day_utc, token, action, outcome,
+       COUNT(*) AS audit_events, ROUND(AVG(elapsed_ms), 1) AS avg_ms
+FROM audit_events
+WHERE ts >= date('now', '-30 days')
+GROUP BY day_utc, token, action, outcome
+ORDER BY day_utc DESC, token, action;"
+```
+
+Report these as **audit events**: retries can produce another successful
+operation event, and authentication/quota refusals can have more than one
+related event. GraphQL currently records one event per document, with its kind
+and size rather than query text, variables or per-resolver voucher counts.
+GraphQL document errors use audit status 400 and outcome `graphql_errors` even
+when the transport response is HTTP 200. These existing logging semantics apply
+equally to the process logs, JSONL and SQLite.
+
+Storage uses WAL with FULL synchronization and a 100 ms lock wait. Readers can
+inspect a snapshot while the proxy writes. If a runtime insert fails (for
+example, another writer holds a lock), the error is logged and other sinks
+continue; voucher requests retain their normal behavior. Failed SQLite writes
+are not queued for replay. Retention and archiving are operator-managed; rows
+are not automatically deleted.
+
+Mount a **local directory**, including the `-wal` and `-shm` files, as a writable
+volume in the read-only container; the image runs as uid/gid 65532. It does not
+include the `sqlite3` analysis CLI. Keep a live backup through SQLite's backup
+API or the CLI's `.backup`, for example:
+
+```sh
+sqlite3 -readonly /var/log/unifi-voucher-proxy/audit.sqlite3 ".backup '/backups/audit.sqlite3'"
+```
+
+SQLite documents [WAL and local filesystem requirements](https://www.sqlite.org/wal.html)
+and [consistent live backups](https://www.sqlite.org/backup.html).
 
 ## When it doesn't work
 
@@ -412,10 +547,11 @@ your log, `silence_insecure_warning = true` silences it — and nothing else:
 
 ## TLS on the proxy's own listener
 
-Pinning upstream protects the API key. It does not protect the client tokens,
-which by default travel to the proxy as plain HTTP. Behind a TLS-terminating
-reverse proxy that is fine; anywhere else, let the listener speak HTTPS
-itself:
+The default HTTP listener is restricted to loopback. For a network listener,
+configure HTTPS. Only set `server.behind_https_proxy = true` on an isolated
+backend reachable exclusively through a trusted TLS terminator. This flag
+does not enable encryption. Add `client_ca_file` to the following section
+to require trusted client certificates in addition to proxy tokens.
 
 ```toml
 [server.tls]
@@ -444,7 +580,7 @@ docker build -t unifi-voucher-proxy .
 ```
 
 Released images — the version tags and `latest` — are built with
-`PROFILE=dist`, which adds fat LTO for a roughly 2.6 MB smaller binary. Branch
+`PROFILE=dist`, which adds fat LTO. Branch
 and `sha-` images use the default `release` profile, which skips the LTO link
 and builds much faster. To reproduce the bytes behind a release tag, and so the
 attestation below, pass it:
@@ -469,6 +605,50 @@ Published images carry build provenance attestation:
 gh attestation verify oci://ghcr.io/sushidev-team/unifi-voucher-proxy:latest \
   --repo sushidev-team/unifi-voucher-proxy
 ```
+
+---
+
+## Tests and coverage
+
+Run the complete suite, including managed client configuration, guided setup,
+REST/GraphQL policy, controller isolation, credential rotation and reload tests:
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --all-targets --all-features --locked -- -D warnings
+cargo test --all-features --locked
+```
+
+CI requires **100% function coverage and 100% line coverage for the proxy
+library**, with zero uncovered functions or lines. This includes shared
+profiles, setup and the generated GraphQL input contract. The existing
+exclusions are `src/main.rs` (CLI/process wiring) and `src/bin/` (the fake
+controller fixture); those binaries are exercised separately by CLI and local
+stack checks. The percentage describes the library, not these excluded files,
+and is not a branch-coverage claim.
+
+Reproduce the gate and generate reports locally with `cargo-llvm-cov` and the
+Rust `llvm-tools-preview` component installed:
+
+```sh
+mkdir -p coverage
+cargo llvm-cov --all-features --locked \
+  --ignore-filename-regex 'src/main\.rs|src/bin/' \
+  --fail-under-functions 100 --fail-uncovered-functions 0 \
+  --fail-under-lines 100 --fail-uncovered-lines 0 \
+  --show-missing-lines --lcov --output-path coverage/lcov.info
+cargo llvm-cov report \
+  --ignore-filename-regex 'src/main\.rs|src/bin/' \
+  --json --summary-only --output-path coverage/summary.json
+cargo llvm-cov report \
+  --ignore-filename-regex 'src/main\.rs|src/bin/' \
+  --html --output-dir coverage
+```
+
+Open `coverage/html/index.html` for the annotated source report. The JSON
+summary contains exact covered/total counts by file; LCOV supports editor and
+coverage-tool integrations. CI uploads all three as the `proxy-coverage`
+artifact. Reports are generated from the same completed test run.
 
 ---
 
@@ -505,7 +685,7 @@ controller key should be supplied:
 ```sh
 UVP_CONTROLLER__API_KEY=…
 UVP_CONTROLLER__HOST=192.168.1.1
-UVP_SERVER__BIND=0.0.0.0:8080
+UVP_SERVER__BIND=127.0.0.1:8080
 UVP_LOG=unifi_voucher_proxy=debug,audit=info
 UVP_LOG_FORMAT=json
 ```
@@ -517,6 +697,7 @@ UVP_LOG_FORMAT=json
 | `serve` | run the proxy (default) |
 | `hash-token` | mint or hash a client token |
 | `fetch-fingerprint` | read the console's certificate fingerprint |
+| `setup` | guided local configuration and maintenance, with review and backup |
 | `check-config` | validate config and print what it grants |
 | `doctor` | probe config, controllers, pins and keys end to end |
 | `healthcheck` | probe a running instance (used by the container healthcheck) |
@@ -524,3 +705,38 @@ UVP_LOG_FORMAT=json
 ## License
 
 MIT
+
+
+## Optional shared voucher journal · current source
+
+Guided setup menu **8 Shared journal** configures a dedicated SQLite file,
+explicit voucher-code retention (off by default) and a per-profile entry limit.
+The proxy assigns each managed profile a persistent public UUID. Compatible
+apps can opt in separately per device and share the active proxy connection by
+QR/invitation. Foreground clients check journal pages about every three seconds.
+
+This journal is **server-readable, not E2E encrypted**. HTTPS protects transport;
+protect the database/disks/backups. Existing process/JSONL/SQLite audit remains
+credential/code-free. Read/append requires `vouchers:read`, a managed profile,
+and the same controller/site grants. It cannot grant configuration-write rights.
+See [journal protocol, SQL queries and retention](docs/journal.md),
+[guided configuration](docs/client-configuration.md), and the
+[website setup guide](https://getvouchers.app/tutorials/set-up-proxy#shared-journal).
+
+## Local guest and voucher simulation
+
+Run the test binary with two unused loopback ports.
+
+```sh
+cargo run --features testing --bin fake-controller -- --bind 127.0.0.1:31672 --portal-demo 18796
+```
+
+Open [the guest example](http://127.0.0.1:18796/) to exercise the redirect
+and an authorization followed by revocation. The [setup simulator](http://127.0.0.1:18796/setup)
+uses an illustrative interface and creates a test voucher through its own
+pinned HTTPS endpoint. It never changes WiFi settings. With Chrome and the
+desktop test dependencies installed, run `node desktop/tests/controller-tour.mjs`
+from this directory to test and record the simulator. Keep these images out
+of the product guide. Compare the [actual hotspot configuration](https://help.ui.com/hc/en-us/articles/115000166827-UniFi-Hotspots-and-Captive-Portals)
+and [guest portal flow](https://help.ui.com/hc/en-us/articles/45781275306519-Authorize-Hotspot-Guests-from-an-External-Portal)
+with the documentation for your controller version.

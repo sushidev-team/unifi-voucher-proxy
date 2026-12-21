@@ -30,7 +30,7 @@ impl Upstream {
     pub fn new(cfg: &ControllerConfig, timeout: Duration) -> Result<Self> {
         let tls = tls::client_config(&cfg.tls)?;
         let client = reqwest::Client::builder()
-            .use_preconfigured_tls(tls)
+            .tls_backend_preconfigured(tls)
             .timeout(timeout)
             .connect_timeout(Duration::from_secs(10))
             // Redirects would let a compromised controller bounce the API key
@@ -107,55 +107,42 @@ impl Upstream {
 
         // The error can render the URL but never the header, so classifying
         // it is safe. Kept short — it reaches the client.
-        let res = req.send().await.map_err(classify_reqwest_error)?;
-
+        let mut res = req.send().await.map_err(classify_reqwest_error)?;
         let status = res.status();
-        let text = res.text().await.unwrap_or_default();
-        let json: Value = if text.trim().is_empty() {
-            Value::Null
-        } else {
-            serde_json::from_str(&text).unwrap_or(Value::Null)
-        };
+
+        // Enforce the limit on the actual bytes, including chunked responses.
+        // Never convert a truncated response into a successful empty create.
+        const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+        let mut body = Vec::new();
+        while let Some(chunk) = res.chunk().await.map_err(classify_reqwest_error)? {
+            if chunk.len() > MAX_RESPONSE_BYTES - body.len() {
+                return Err(ProxyError::UpstreamUnreachable(
+                    "response exceeds 8 MiB".into(),
+                ));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let json = serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null);
 
         if status.is_success() {
             return Ok(json);
         }
 
-        // A 5xx body is where a controller would put internals — a stack trace,
-        // a path, a component name. That is the operator's to read in the log,
-        // not the client's to receive, so only the status crosses back.
+        // Authentication and server errors can include credentials or internal
+        // details. Neither client responses nor logs should repeat that body.
         let message = if status.is_server_error() {
-            // Resolved before the macro, as in `audit`: `tracing` only evaluates
-            // field expressions when a subscriber is listening, which makes them
-            // invisible to coverage.
-            let code = status.as_u16();
-            let body = clamp(&text);
-            tracing::warn!(
-                status = code,
-                body = %body,
-                "the controller returned a server error"
-            );
+            tracing::warn!(%status, "controller server error");
             format!(
                 "the controller reported an error (HTTP {})",
                 status.as_u16()
             )
         } else if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
-            // Checked before the controller's own message, never after. A 401
-            // here is not about the caller's request at all — it says the
-            // *proxy's* key was refused. The caller can do nothing with that,
-            // and the controller's wording can describe the very secret this
-            // proxy exists to hold, so it goes to the operator's log instead.
-            let code = status.as_u16();
-            let body = clamp(&text);
-            tracing::warn!(
-                status = code,
-                body = %body,
-                "the controller rejected the proxy's API key"
-            );
+            tracing::warn!(%status, "controller rejected the proxy's API key");
             "the controller rejected the proxy's API key".to_string()
         } else {
             json.get("message")
                 .and_then(Value::as_str)
+                .filter(|message| !message.contains(self.api_key.expose()))
                 .map(clamp)
                 .unwrap_or_else(|| format!("controller request failed (HTTP {})", status.as_u16()))
         };

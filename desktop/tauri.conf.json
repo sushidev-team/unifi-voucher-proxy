@@ -1,0 +1,26 @@
+{
+  "productName": "UniFi Proxy Server",
+  "identifier": "dev.sushidev.unifi-proxy-server",
+  "build": { "frontendDist": "ui" },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [{
+      "label": "main", "title": "UniFi Proxy Server",
+      "width": 1110, "height": 784, "minWidth": 740, "minHeight": 580,
+      "dragDropEnabled": false
+    }],
+    "security": {
+      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'self' data:; style-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'",
+      "capabilities": [{"identifier": "local", "windows": ["main"], "permissions": ["allow-manage", "allow-check-controller", "allow-diagnose", "allow-discover-proxies", "allow-suggest-port", "allow-software-update"]}]
+    }
+  },
+  "plugins":{"updater":{"pubkey":"","requireSignedVersion":true}},
+  "bundle": {
+    "active": true,
+    "targets": ["app","nsis","deb","appimage"],
+    "icon": ["icons/icon.png","icons/icon.icns","icons/icon.ico"],
+    "category": "Utility",
+    "windows":{"nsis":{"installMode":"currentUser"}},
+    "macOS": {"minimumSystemVersion":"12.0"}
+  }
+}

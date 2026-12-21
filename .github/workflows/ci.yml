@@ -31,34 +31,45 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
+          # Keep the instrumented build aligned with cargo-llvm-cov's artifact layout.
+          toolchain: 1.97.1
           components: llvm-tools-preview
       - uses: Swatinem/rust-cache@v2
-      - uses: taiki-e/install-action@cargo-llvm-cov
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov@0.9.0
       # The library is where all the logic lives. The binaries are excluded so
       # the number means something: main.rs is a thin CLI shell over the lib,
       # and src/bin/fake_controller.rs is a test fixture that exists to be
       # driven by the end-to-end script, not by unit tests — counting it would
       # measure the fixture instead of the proxy.
       #
-      # The gate is 99, not 100, for one honest reason: `#[derive(InputObject)]`
-      # on CreateVoucherInput generates a function with no reachable call site
-      # (it exists for Apollo Federation SDL export, which this server does not
-      # do). That single line is the only uncovered one; every hand-written line
-      # in the crate is exercised. Stable Rust has no way to mark generated code
-      # as out of scope, so the threshold absorbs it rather than the project
-      # pretending otherwise.
+      # All library functions and lines, including guided setup and the
+      # generated GraphQL input contract, must be exercised. Also require zero
+      # uncovered items so rounding cannot hide a regression.
       - name: Measure
         run: |
+          mkdir -p coverage
           cargo llvm-cov --all-features --locked \
             --ignore-filename-regex 'src/main\.rs|src/bin/' \
-            --fail-under-lines 99 \
+            --fail-under-functions 100 --fail-uncovered-functions 0 \
+            --fail-under-lines 100 \
+            --fail-uncovered-lines 0 \
             --show-missing-lines \
-            --lcov --output-path lcov.info
+            --lcov --output-path coverage/lcov.info
+      - name: Export readable and machine-readable reports
+        run: |
+          cargo llvm-cov report \
+            --ignore-filename-regex 'src/main\.rs|src/bin/' \
+            --json --summary-only --output-path coverage/summary.json
+          cargo llvm-cov report \
+            --ignore-filename-regex 'src/main\.rs|src/bin/' \
+            --html --output-dir coverage
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: lcov
-          path: lcov.info
+          name: proxy-coverage
+          path: coverage/
 
   audit:
     name: dependency audit

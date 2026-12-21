@@ -51,6 +51,21 @@ fn load(contents: &str) -> anyhow::Result<Config> {
 // --- the happy path --------------------------------------------------------
 
 #[test]
+fn network_listeners_and_history_require_explicit_safe_settings() {
+    for (settings, message) in [
+        ("[server]\nbind = '0.0.0.0:8080'", "network listeners require"),
+        ("[server.tls]\ncert_file = 'test.crt'\nkey_file = 'test.key'\nclient_ca_file = 'missing-ca-dir/test.pem'", "server.tls.client_ca_file"),
+        ("[limits]\nquota_sqlite = 'daily.db'\n[audit]\nsqlite = 'daily.db'", "separate database"),
+        ("[audit]\nretention_days = 7", "requires audit.sqlite"),
+        ("[audit]\nsqlite = 'audit.db'\nretention_days = 3651", "1 to 3650 days"),
+    ] {
+        let err = load(&format!("{settings}\n{}", minimal())).unwrap_err();
+        assert!(format!("{err:#}").contains(message), "{err:#}");
+    }
+    load(&format!("[server]\nbind = '0.0.0.0:8080'\nbehind_https_proxy = true\n[audit]\nsqlite = 'audit.db'\nretention_days = 7\n{}", minimal())).unwrap();
+}
+
+#[test]
 fn a_minimal_config_loads_with_sensible_defaults() {
     let cfg = load(&minimal()).unwrap();
     assert_eq!(cfg.controller.as_ref().unwrap().host, "192.168.1.1");
@@ -58,7 +73,7 @@ fn a_minimal_config_loads_with_sensible_defaults() {
         cfg.controller.as_ref().unwrap().api_key.expose(),
         "real-key"
     );
-    assert_eq!(cfg.server.bind.to_string(), "0.0.0.0:8080");
+    assert_eq!(cfg.server.bind.to_string(), "127.0.0.1:8080");
     assert_eq!(cfg.server.max_body_bytes, 65536);
     assert!(!cfg.server.graphql_playground);
     assert_eq!(cfg.limits.max_vouchers_per_request, 10);
@@ -1031,6 +1046,35 @@ hash = "{VALID_HASH}"
 }
 
 #[test]
+fn sqlite_audit_is_opt_in_and_validates_paths_without_creating_a_database() {
+    assert!(load(&minimal()).unwrap().audit.sqlite.is_none());
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("audit.db");
+    let config = load(&format!("[audit]\nsqlite = {:?}\n{}", database, minimal())).unwrap();
+    assert_eq!(config.audit.sqlite, Some(database.clone()));
+    assert!(!database.exists());
+    for audit in [
+        "sqlite = \"\"",
+        "sqlite = \":memory:\"",
+        "file = \"audit.db\"\nsqlite = \"audit.db\"",
+    ] {
+        assert!(load(&format!("[audit]\n{audit}\n{}", minimal())).is_err());
+    }
+}
+
+#[test]
+fn the_environment_can_select_a_sqlite_audit_file() {
+    let _guard = env_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("audit.db");
+    let (_config_dir, config) = write(&minimal());
+    std::env::set_var("UVP_AUDIT__SQLITE", &database);
+    let loaded = Config::load(Some(&config));
+    std::env::remove_var("UVP_AUDIT__SQLITE");
+    assert_eq!(loaded.unwrap().audit.sqlite, Some(database));
+}
+
+#[test]
 fn a_webhook_needs_an_http_url_and_a_non_empty_event_list() {
     let err = load(&format!(
         r#"
@@ -1212,4 +1256,40 @@ max_vouchers_per_day = 25
         25
     );
     assert_eq!(cfg.limits.max_vouchers_per_day, 0);
+}
+
+#[test]
+fn a_wildcard_cors_origin_is_an_explicit_valid_configuration() {
+    let cfg = load(&format!(
+        "[server]\ncors_allowed_origins = [\"*\"]\n{}",
+        minimal()
+    ))
+    .unwrap();
+    assert_eq!(cfg.server.cors_allowed_origins, vec!["*"]);
+}
+
+#[test]
+fn rejects_duplicate_or_ambiguous_audit_identities() {
+    for name in ["phone", "-", "line\\nfeed"] {
+        let config = format!(
+            "{}\n[[tokens]]\nname = \"{name}\"\nhash = \"{VALID_HASH}\"\n",
+            minimal()
+        );
+        assert!(load(&config)
+            .unwrap_err()
+            .to_string()
+            .contains("token name"));
+    }
+}
+
+#[test]
+fn cli_environment_does_not_override_the_server_configuration() {
+    let _guard = env_lock();
+    let (_dir, path) = write(&minimal());
+    std::env::set_var("UVP_CONFIG", &path);
+    std::env::set_var("UVP_HEALTHCHECK_URL", "http://localhost:9000/healthz");
+    let result = Config::load(Some(&path));
+    std::env::remove_var("UVP_CONFIG");
+    std::env::remove_var("UVP_HEALTHCHECK_URL");
+    assert!(result.is_ok(), "{result:?}");
 }

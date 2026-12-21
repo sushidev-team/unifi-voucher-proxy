@@ -7,7 +7,7 @@
 //!
 //! Every record reaches the log stream (the `audit` tracing target), always.
 //! Beyond that, [`AuditSink`] can copy records to an append-only JSONL file
-//! with rotation — container log rotation silently eats stdout months before
+//! with rotation, retain them in a queryable SQLite database — container log rotation silently eats stdout months before
 //! anyone asks the question above — and push the security-relevant subset to a
 //! webhook, because a certificate mismatch is something an operator should be
 //! told about, not something they should grep for.
@@ -26,6 +26,7 @@ use governor::state::{InMemoryState, NotKeyed};
 use governor::{Quota, RateLimiter};
 use serde_json::{json, Value};
 
+use crate::audit_sqlite::SqliteAudit;
 use crate::config::AuditConfig;
 
 /// One line per request.
@@ -47,11 +48,35 @@ pub struct AuditRecord<'a> {
 #[derive(Debug)]
 pub struct AuditSink {
     file: Option<Mutex<RotatingFile>>,
+    sqlite: Option<Mutex<SqliteAudit>>,
     webhook: Option<Webhook>,
+    retention: Option<u16>,
+    denials: AtomicU64,
+    faults: AtomicU64,
 }
 
 impl AuditSink {
     pub fn from_config(cfg: &AuditConfig) -> Result<Self> {
+        let sqlite = cfg
+            .sqlite
+            .as_ref()
+            .map(|path| {
+                SqliteAudit::open(path)
+                    .with_context(|| format!("cannot open audit.sqlite {}", path.display()))
+                    .map(Mutex::new)
+            })
+            .transpose()?;
+        // Catch aliases (including a JSONL symlink to the database) before the
+        // file sink can append text to an otherwise valid SQLite file.
+        if let (Some(file), Some(database)) = (&cfg.file, &cfg.sqlite) {
+            if file
+                .canonicalize()
+                .ok()
+                .is_some_and(|file| database.canonicalize().ok().as_ref() == Some(&file))
+            {
+                anyhow::bail!("audit.file and audit.sqlite must use different files");
+            }
+        }
         let file = match &cfg.file {
             Some(path) => Some(Mutex::new(
                 RotatingFile::open(path.clone(), cfg.rotate_max_bytes, cfg.rotate_keep)
@@ -60,35 +85,91 @@ impl AuditSink {
             None => None,
         };
         let webhook = cfg.webhook.as_ref().map(Webhook::new).transpose()?;
-        Ok(Self { file, webhook })
+        let sink = Self {
+            file,
+            sqlite,
+            webhook,
+            retention: cfg.retention_days,
+            denials: AtomicU64::default(),
+            faults: AtomicU64::default(),
+        };
+        sink.prune()?;
+        Ok(sink)
+    }
+
+    pub fn prune(&self) -> Result<()> {
+        if let (Some(db), Some(days)) = (&self.sqlite, self.retention) {
+            anyhow::ensure!((1..=3650).contains(&days), "invalid history retention");
+            db.lock().expect("audit SQLite poisoned").prune(days)?;
+        }
+        Ok(())
+    }
+
+    pub fn security_metrics(&self) -> String {
+        let denied = self.denials.load(Ordering::Relaxed);
+        let failures = self.faults.load(Ordering::Relaxed);
+        let dropped = self
+            .webhook
+            .as_ref()
+            .map_or(0, |w| w.dropped.load(Ordering::Relaxed));
+        format!(
+            "# TYPE uvp_security_denials_total counter
+uvp_security_denials_total {denied}
+# TYPE uvp_security_failures_total counter
+uvp_security_failures_total {failures}
+# TYPE uvp_webhook_dropped_total counter
+uvp_webhook_dropped_total {dropped}
+"
+        )
+    }
+
+    fn observe(&self, status: u16) {
+        if (400..500).contains(&status) {
+            self.denials.fetch_add(1, Ordering::Relaxed);
+        }
+        if status >= 500 {
+            self.faults.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub fn emit(&self, r: &AuditRecord) {
+        self.observe(r.status);
         // Resolved before the macro rather than inside it. `tracing` only
         // evaluates field expressions when a subscriber is listening, which
         // makes them invisible to coverage and awkward to reason about; these
         // are trivial reads, so computing them unconditionally costs nothing
         // and keeps the record's shape obvious.
+        let AuditRecord {
+            token,
+            action,
+            status,
+            outcome,
+            ..
+        } = *r;
         let controller = r.controller.unwrap_or("-");
         let site = r.site.unwrap_or("-");
         let target_id = r.target.unwrap_or("-");
         let count = r.count.unwrap_or(0);
         let elapsed_ms = r.elapsed.as_millis() as u64;
 
+        let message = "request";
         tracing::info!(
             target: "audit",
-            token = r.token,
-            action = r.action,
+            token,
+            action,
             controller,
             site,
             target_id,
             count,
-            status = r.status,
-            outcome = r.outcome,
+            status,
+            outcome,
             elapsed_ms,
-            "request"
+            message
         );
 
+        if self.file.is_none() && self.sqlite.is_none() && self.webhook.is_none() {
+            return;
+        }
         self.dispatch(
             json!({
                 "ts": timestamp(),
@@ -108,18 +189,19 @@ impl AuditSink {
 
     /// Audit entry for a request that never got as far as identifying a caller.
     pub fn rejected(&self, action: &str, reason: &str, status: u16) {
-        tracing::warn!(
-            target: "audit",
-            token = "-",
-            action = action,
-            outcome = reason,
-            status = status,
-            "rejected"
-        );
+        self.denied("-", action, reason, status);
+    }
+
+    pub(crate) fn denied(&self, token: &str, action: &str, reason: &str, status: u16) {
+        self.observe(status);
+        tracing::warn!(target: "audit", token, action, outcome=reason, status, "rejected");
+        if self.file.is_none() && self.sqlite.is_none() && self.webhook.is_none() {
+            return;
+        }
         self.dispatch(
             json!({
                 "ts": timestamp(),
-                "token": "-",
+                "token": token,
                 "action": action,
                 "status": status,
                 "outcome": reason,
@@ -129,6 +211,12 @@ impl AuditSink {
     }
 
     fn dispatch(&self, line: Value, outcome: &str) {
+        if let Some(database) = &self.sqlite {
+            let database = database.lock().expect("audit SQLite poisoned");
+            if let Err(error) = database.write(&line) {
+                tracing::error!("cannot write to audit SQLite: {error}");
+            }
+        }
         if let Some(file) = &self.file {
             let mut file = file.lock().expect("audit file poisoned");
             if let Err(e) = file.write_line(&line.to_string()) {
@@ -224,7 +312,8 @@ struct Webhook {
 impl Webhook {
     fn new(cfg: &crate::config::WebhookConfig) -> Result<Self> {
         let client = reqwest::Client::builder()
-            .use_preconfigured_tls(crate::tls::client_config(&Default::default())?)
+            .tls_backend_preconfigured(crate::tls::client_config(&Default::default())?)
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(10))
             .build()
             .context("failed to build the audit webhook client")?;
@@ -262,10 +351,8 @@ impl Webhook {
         handle.spawn(async move {
             match client.post(&url).json(&payload).send().await {
                 Ok(res) if !res.status().is_success() => {
-                    tracing::warn!(
-                        status = res.status().as_u16(),
-                        "audit webhook answered non-2xx"
-                    );
+                    let status = res.status().as_u16();
+                    tracing::warn!(status, "audit webhook answered non-2xx");
                 }
                 Ok(_) => {}
                 Err(e) => tracing::warn!("audit webhook failed: {e}"),
@@ -278,6 +365,33 @@ impl Webhook {
 mod tests {
     use super::*;
     use crate::config::WebhookConfig;
+
+    #[test]
+    fn retention_removes_old_records_on_reopen_and_preserves_new_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("events.sqlite");
+        let mut cfg = AuditConfig {
+            sqlite: Some(file.clone()),
+            retention_days: Some(7),
+            ..AuditConfig::default()
+        };
+        let sink = AuditSink::from_config(&cfg).unwrap();
+        sink.emit(&record("ok", "old"));
+        let db = rusqlite::Connection::open(file).unwrap();
+        db.execute("UPDATE audit_events SET ts='2000-01-01T00:00:00Z'", [])
+            .unwrap();
+        sink.emit(&record("ok", "recent"));
+        drop(sink);
+        let _reopened = AuditSink::from_config(&cfg).unwrap();
+        let tokens: String = db
+            .query_row("SELECT group_concat(token) FROM audit_events", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(tokens, "recent");
+        cfg.retention_days = Some(0);
+        assert!(AuditSink::from_config(&cfg).is_err());
+    }
 
     fn record<'a>(outcome: &'a str, token: &'a str) -> AuditRecord<'a> {
         AuditRecord {
@@ -415,21 +529,163 @@ mod tests {
     }
 
     #[test]
-    fn a_write_failure_is_survived() {
-        // Rotation into a directory that has meanwhile vanished: the write
-        // fails, the emit does not panic, and serving continues.
+    fn sqlite_can_run_alone_or_alongside_jsonl_and_reopens_without_losing_events() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("audit.jsonl");
-        let sink = AuditSink::from_config(&AuditConfig {
+        let database = dir.path().join("audit.sqlite3");
+        let jsonl = dir.path().join("audit.jsonl");
+        std::fs::write(&jsonl, "").unwrap();
+        let cfg = AuditConfig {
+            sqlite: Some(database.clone()),
+            file: Some(jsonl.clone()),
+            ..AuditConfig::default()
+        };
+        let sink = AuditSink::from_config(&cfg).unwrap();
+        sink.emit(&record("ok", "phone"));
+        sink.rejected("/api/self", "unknown_token", 401);
+        drop(sink);
+        let connection = rusqlite::Connection::open(&database).unwrap();
+        let persisted: i64 = connection
+            .query_row("SELECT count(*) FROM audit_events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(persisted, 2);
+        let optional: i64 = connection.query_row("SELECT count(*) FROM audit_events WHERE status=401 AND controller IS NULL AND elapsed_ms IS NULL", [], |r| r.get(0)).unwrap();
+        assert_eq!(optional, 1);
+        assert_eq!(std::fs::read_to_string(jsonl).unwrap().lines().count(), 2);
+        let sink = AuditSink::from_config(&AuditConfig { file: None, ..cfg }).unwrap();
+        sink.emit(&record("ok", "another-device"));
+        let persisted: i64 = connection
+            .query_row("SELECT count(*) FROM audit_events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(persisted, 3);
+    }
+
+    #[test]
+    fn invalid_sqlite_destinations_and_jsonl_aliases_fail_before_serving() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = AuditSink::from_config(&AuditConfig {
+            sqlite: Some(dir.path().join("missing/audit.db")),
+            ..AuditConfig::default()
+        })
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("audit.sqlite"));
+        let path = dir.path().join("audit.db");
+        let err = AuditSink::from_config(&AuditConfig {
             file: Some(path.clone()),
+            sqlite: Some(path),
+            ..AuditConfig::default()
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("different files"));
+    }
+
+    #[test]
+    fn sqlite_write_failures_are_logged_and_do_not_suppress_the_file_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let trace = dir.path().join("trace.log");
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .without_time()
+                .with_writer(File::create(&trace).unwrap())
+                .finish(),
+        );
+        tracing::callsite::rebuild_interest_cache();
+        let path = dir.path().join("audit.db");
+        let file = dir.path().join("audit.jsonl");
+        let sink = AuditSink::from_config(&AuditConfig {
+            sqlite: Some(path.clone()),
+            file: Some(file.clone()),
+            ..AuditConfig::default()
+        })
+        .unwrap();
+        let blocker = rusqlite::Connection::open(path).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        sink.emit(&record("ok", "phone"));
+        assert!(std::fs::read_to_string(&trace)
+            .unwrap()
+            .contains("cannot write to audit SQLite"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap().lines().count(), 1);
+        blocker.execute_batch("ROLLBACK").unwrap();
+        sink.emit(&record("ok", "phone"));
+        let persisted: i64 = blocker
+            .query_row("SELECT count(*) FROM audit_events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(persisted, 1);
+    }
+
+    #[test]
+    fn sqlite_serializes_concurrent_writers_while_an_analysis_reader_keeps_its_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.db");
+        let sink = std::sync::Arc::new(
+            AuditSink::from_config(&AuditConfig {
+                sqlite: Some(path.clone()),
+                ..AuditConfig::default()
+            })
+            .unwrap(),
+        );
+        let reader = rusqlite::Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        let before: i64 = reader
+            .query_row("SELECT count(*) FROM audit_events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(before, 0);
+        let writers: Vec<_> = (0..4)
+            .map(|_| {
+                let sink = sink.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..8 {
+                        sink.rejected("/api/self", "missing_token", 401);
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        let during: i64 = reader
+            .query_row("SELECT count(*) FROM audit_events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(during, 0);
+        reader.execute_batch("COMMIT").unwrap();
+        let after: i64 = reader
+            .query_row("SELECT count(*) FROM audit_events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(after, 32);
+    }
+
+    #[test]
+    fn a_write_failure_is_survived() {
+        let log_dir = tempfile::tempdir().unwrap();
+        let log_path = log_dir.path().join("trace.log");
+        let logs = File::create(&log_path).unwrap();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .without_time()
+                .with_writer(logs)
+                .finish(),
+        );
+        tracing::callsite::rebuild_interest_cache();
+        let dir = tempfile::tempdir().unwrap();
+        let sink = AuditSink::from_config(&AuditConfig {
+            file: Some(dir.path().join("audit.jsonl")),
             rotate_max_bytes: 4096,
             ..AuditConfig::default()
         })
         .unwrap();
-        drop(dir); // the directory is gone; rotation and reopening will fail
-        for _ in 0..3 {
+        // An already-open file survives unlinking on Unix. Issue enough
+        // records to force rotation, so this actually reaches the I/O error.
+        drop(dir);
+        for _ in 0..32 {
             sink.emit(&record("ok", "phone"));
         }
+        let logs = std::fs::read_to_string(&log_path).unwrap();
+        assert!(logs.contains("cannot write to the audit file"), "{logs}");
     }
 
     fn hook(url: &str, events: &[&str], max_per_minute: u32) -> WebhookConfig {
@@ -472,6 +728,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_non_successful_webhook_response_is_logged_without_losing_the_audit_record() {
+        let log_dir = tempfile::tempdir().unwrap();
+        let log_path = log_dir.path().join("trace.log");
+        let logs = File::create(&log_path).unwrap();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .without_time()
+                .with_writer(logs)
+                .finish(),
+        );
+        tracing::callsite::rebuild_interest_cache();
+        let receiver = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&receiver)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let sink = AuditSink::from_config(&AuditConfig {
+            file: Some(path.clone()),
+            webhook: Some(hook(&receiver.uri(), &["unknown_token"], 60)),
+            ..AuditConfig::default()
+        })
+        .unwrap();
+        sink.rejected("/api/self", "unknown_token", 401);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if std::fs::read_to_string(&log_path)
+                    .unwrap()
+                    .contains("audit webhook answered non-2xx")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the webhook failure must be logged promptly");
+        let logs = std::fs::read_to_string(&log_path).unwrap();
+        assert!(logs.contains("status=503"), "{logs}");
+        let record: Value =
+            serde_json::from_str(std::fs::read_to_string(path).unwrap().trim()).unwrap();
+        assert_eq!(record["outcome"], "unknown_token");
+    }
+
+    #[tokio::test]
     async fn the_webhook_is_rate_limited_so_a_flood_cannot_amplify() {
         let receiver = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("POST"))
@@ -510,6 +814,9 @@ mod tests {
         })
         .unwrap();
         sink.rejected("/api/self", "unknown_token", 401);
+        assert!(sink
+            .security_metrics()
+            .contains("uvp_webhook_dropped_total 1\n"));
         assert_eq!(
             sink.webhook
                 .as_ref()

@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="de">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>GetVouchers · UniFi Testkonsole</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#101e34;background:#f4f7fc;font:16px/1.5 system-ui,sans-serif}
+main,header{width:min(980px,93%);margin:auto}header,.row,.action{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+header{height:88px}header b{font-size:21px;letter-spacing:-.7px}b i{color:#2563eb;font-style:normal}small{color:#546687}
+.badge{font-size:13px;border-radius:20px;padding:5px 12px;font-weight:650;background:#e4ecfc;color:#1b50bc}.yes{background:#d9f9e9;color:#04684d}
+main{padding-top:5vh}h1{font-size:clamp(29px,4vw,43px);line-height:1.12;letter-spacing:-.045em;margin:4px 0 12px}p{color:#546687;margin:6px 0 20px}
+section{display:grid;grid-template-columns:1fr 1fr;gap:20px;margin-top:30px}
+article{background:white;border:1px solid #dfe7f3;border-radius:23px;padding:28px;box-shadow:0 12px 30px #1f406309;min-width:0}
+article:first-child{background:#0b2145;color:white;display:flex;flex-direction:column;justify-content:space-between}
+article:first-child p,article:first-child small{color:#bdcff4}article:first-child h2{font-size:30px;letter-spacing:-.9px;line-height:1.14;margin:12px 0}
+a,button{display:inline-flex;font:inherit;font-weight:600;align-items:center;justify-content:center;text-decoration:none;color:white;border:0;border-radius:12px;padding:13px 20px;background:#2262e7;cursor:pointer}
+a:hover,button:hover{background:#174db7}button:disabled{opacity:.5}.action>*{flex:1}
+.row{border-top:1px solid #edf1f7;padding:15px 0;font-size:14px}.row span{color:#516481}code{font:13px/1.5 ui-monospace,monospace;overflow-wrap:anywhere}
+h3{margin:0 0 18px;font-size:19px;letter-spacing:-.35px}footer{margin:22px 0 44px}#err{color:#ac3041;font-weight:600}
+svg{display:block;color:#89bcff;margin-bottom:25px}#status{margin-bottom:20px} [hidden]{display:none!important}
+@media(max-width:720px){section{grid-template-columns:1fr}main{padding-top:1vh}article{padding:21px}header{font-size:14px}}
+</style>
+<header><b>Get<i>Vouchers</i></b><span class="badge">UniFi · Simulation</span><a href="/setup">Controller einrichten →</a></header>
+<main>
+<h1>Vom Gäste-WLAN ins Portal</h1>
+<p>Teste die Weiterleitung und Freigabe mit einem virtuellen Gastgerät.</p>
+<section>
+<article>
+<div>
+<svg width="64" height="52" viewBox="0 0 64 52" fill="none" stroke="currentColor" stroke-width="5" stroke-linecap="round"><path d="M4 13Q32 -8 60 13M13 24Q32 9 51 24M22 35Q32 27 42 35"/><circle cx="32" cy="45" r="3" fill="currentColor"/></svg>
+<small id="step">01 / 03 · WLAN auswählen</small><h2 id="title">Seehaus Guest</h2>
+<p id="info">Der Controller leitet dich beim Beitritt zur Testseite weiter. Es wird keine echte WLAN-Verbindung hergestellt.</p>
+</div>
+<div class="action"><a id="join" href="/join">WLAN beitreten →</a><button hidden id="allow">Gast freigeben →</button><button id="stop" hidden>Freigabe beenden</button></div>
+</article>
+<article>
+<h3>Live-Status der Konsole</h3>
+<span class="badge" id="status" role="status">Verbindung wird geprüft …</span>
+<div class="row"><span>Testgerät</span><code>02:00:00:00:00:01</code></div>
+<div class="row"><span>Access Point</span><code>02:00:00:00:00:02</code></div>
+<div class="row"><span>Netzwerk</span><strong>Seehaus Guest</strong></div>
+<div class="row"><span>Freigabe bis</span><strong id="until">—</strong></div>
+<div class="row"><span>Datenlimit</span><strong id="limit">—</strong></div>
+</article>
+</section>
+<p id="err" role="alert"></p>
+<footer><small>Lokaler Fake Controller · Die Testseite sendet keine E-Mails und ändert kein echtes Netzwerk. Alle Freigaben enden beim Neustart.</small></footer>
+</main>
+<script>
+const el=id=>document.getElementById(id);
+const query=new URLSearchParams(location.search);
+const arrived=location.pathname==='/guest/s/default/' && query.get('id')==='02:00:00:00:00:01' && query.get('ap')==='02:00:00:00:00:02' && query.get('ssid')==='Seehaus Guest';
+let busy=false;
+async function update(action){
+ if(busy)return;
+ busy=true;
+ for(const btn of document.querySelectorAll('button'))btn.disabled=true;
+ try{
+ const res=await fetch('/device',action?{method:'POST',headers:{'Content-Type':'application/json','X-Demo-Action':'guest'},body:JSON.stringify(action)}:{});
+ if(!res.ok)throw Error();
+ const {access}=await res.json(),ok=access.authorized;
+ if(action==='stop'){location.replace('/');return;}
+ el('err').textContent='';
+ el('status').classList.toggle('yes',ok);
+ el('status').textContent=ok?'Zugang freigegeben':arrived?'Wartet auf Freigabe':'Noch kein Zugang';
+ el('until').textContent=ok?new Date(access.authorization.expiresAt).toLocaleString('de-AT'):'—';
+ el('limit').textContent=access.authorization?.dataUsageLimitMBytes?access.authorization.dataUsageLimitMBytes+' MB':'—';
+ el('join').hidden=arrived||ok;
+ el('allow').hidden=!arrived||ok;
+ el('stop').hidden=!ok;
+ el('step').textContent=ok?'03 / 03 · Freigabe bestätigt':arrived?'02 / 03 · Externes Portal':'01 / 03 · WLAN auswählen';
+ el('title').textContent=ok?'Gast ist verbunden':arrived?'Willkommen im Seehaus':'Seehaus Guest';
+ el('info').textContent=ok?'Die Konsole hat die Freigabe bestätigt. Du kannst sie jederzeit wieder beenden.':arrived?'Die Weiterleitung ist angekommen. Simuliere jetzt die Bestätigung durch das Portal für 2 Stunden und 500 MB.':'Beim Beitritt öffnet sich die Testseite des Gästeportals.';
+ }catch{el('err').textContent='Testkonsole nicht erreichbar. Bitte überprüfe den lokalen Dienst.';el('status').textContent='Offline';}
+ finally{busy=false;for(const btn of document.querySelectorAll('button'))btn.disabled=false}
+}
+el('allow').onclick=()=>update('allow');el('stop').onclick=()=>update('stop');update();setInterval(()=>update(),5000);
+</script>
+</html>

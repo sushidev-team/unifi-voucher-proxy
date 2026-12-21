@@ -38,10 +38,10 @@ async fn stub_console_with(
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let cert_der = CertificateDer::from(cert.cert.der().to_vec());
     let fingerprint = hex::encode(Sha256::digest(cert_der.as_ref()));
-    let key = PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap();
+    let key = PrivateKeyDer::try_from(cert.signing_key.serialize_der()).unwrap();
 
     let builder = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ));
     let builder = match version {
         Some(v) => builder.with_protocol_versions(&[v]).unwrap(),
@@ -405,4 +405,18 @@ async fn a_list_that_does_not_contain_the_console_is_still_refused() {
     // Several pins widen which certificates count, never whether they count.
     let err = upstream.list_sites().await.unwrap_err();
     assert!(err.to_string().contains("fingerprint mismatch"), "{err}");
+}
+
+#[tokio::test]
+async fn fingerprint_probing_rejects_a_plain_http_response_without_a_certificate() {
+    let receiver = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .respond_with(wiremock::ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&receiver)
+        .await;
+    let error = tls::probe_fingerprint(&receiver.uri(), Duration::from_secs(2))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("no certificate was presented"));
 }

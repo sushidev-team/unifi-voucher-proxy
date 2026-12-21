@@ -1,0 +1,86 @@
+name: Sign Windows release file
+on:
+  workflow_call:
+    inputs:
+      source: { required: true, type: string }
+      destination: { required: true, type: string }
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  sign:
+    if: >-
+      github.repository == 'sushidev-team/unifi-voucher-proxy' &&
+      github.event_name == 'release' && github.event.action == 'published' &&
+      github.event.release.draft == false && github.event.release.prerelease == false &&
+      startsWith(github.ref, 'refs/tags/desktop-v')
+    environment: proxy-windows
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ${{ inputs.source }}
+          path: incoming
+      - id: file
+        shell: pwsh
+        env:
+          SOURCE: ${{ inputs.source }}
+          DEST: ${{ inputs.destination }}
+        run: |
+          $files = @(Get-ChildItem incoming -Force)
+          if ($files.Count -ne 1 -or $files[0].PSIsContainer) { throw 'Expected a single release executable' }
+          if ($env:GITHUB_REF_NAME -cnotmatch '^desktop-v(\d+\.\d+\.\d+)$') { throw 'Invalid version' }
+          $version = $Matches[1]
+          if ($env:SOURCE -cmatch '^unsigned-windows-(x86_64|aarch64)$') {
+            $name = 'unifi-proxy-server.exe'
+            $destination = "binary-$($Matches[1])"
+          } elseif ($env:SOURCE -cmatch '^installer-(x86_64|aarch64)$') {
+            $name = "unifi-proxy-server-windows-$($Matches[1])-$version.exe"
+            $destination = "package-windows-$($Matches[1])"
+          } else { throw 'Unapproved input' }
+          if ($files[0].Name -cne $name -or $env:DEST -cne $destination) { throw 'Unexpected release file' }
+          "path=$($files[0].FullName)" >> $env:GITHUB_OUTPUT
+      - name: Recheck published release and tag after approval
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ github.event.release.id }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^desktop-v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME" --jq 'select(.draft == false and .prerelease == false and .immutable != true) | .id')" = "$RELEASE_ID"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA"
+      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - uses: azure/artifact-signing-action@b443cf8ea4124818d2ea9f043cba29fc3ec47b16 # v1
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_CERTIFICATE_PROFILE }}
+          files: ${{ steps.file.outputs.path }}
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          cache-dependencies: 'false'
+      - name: Require trusted publisher and timestamp
+        shell: pwsh
+        env:
+          SUBJECT: ${{ vars.WINDOWS_SIGNER_SUBJECT }}
+          FILE: ${{ steps.file.outputs.path }}
+        run: |
+          $sig = Get-AuthenticodeSignature -LiteralPath $env:FILE
+          if (!$env:SUBJECT -or $sig.Status -ne 'Valid' -or !$sig.TimeStamperCertificate -or $sig.SignerCertificate.Subject -cne $env:SUBJECT) {
+            throw 'Unexpected Authenticode signature'
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ inputs.destination }}
+          path: incoming/*.exe
+          retention-days: 3
+          if-no-files-found: error

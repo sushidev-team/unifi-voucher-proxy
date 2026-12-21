@@ -336,3 +336,31 @@ async fn reading_one_voucher_reaches_the_right_path() {
     assert!(upstream.get_voucher("default", "../self").await.is_err());
     assert!(upstream.get_voucher("../self", "v7").await.is_err());
 }
+
+#[tokio::test]
+async fn bounds_controller_responses_and_filters_echoed_credentials() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b'x'; 8 * 1024 * 1024 + 1]))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(400).set_body_json(json!({"message":"invalid upstream-key"})),
+        )
+        .mount(&server)
+        .await;
+    let upstream = upstream_for(&server.uri(), Duration::from_secs(5));
+    assert!(upstream
+        .list_sites()
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("8 MiB"));
+    assert!(!upstream
+        .create_vouchers("site", &json!({}))
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("upstream-key"));
+}

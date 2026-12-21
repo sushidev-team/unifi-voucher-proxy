@@ -27,6 +27,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Guided local setup and maintenance, with review and backup before saving.
+    Setup {
+        #[arg(short, long, env = "UVP_CONFIG", default_value = "config.toml")]
+        config: PathBuf,
+    },
     /// Run the proxy (default).
     Serve {
         #[arg(short, long, env = "UVP_CONFIG", default_value = "config.toml")]
@@ -95,6 +100,11 @@ enum Command {
 async fn main() -> Result<()> {
     init_tracing();
     match Cli::parse().command {
+        Some(Command::Setup { config }) => unifi_voucher_proxy::setup::run(
+            &config,
+            &mut std::io::stdin().lock(),
+            &mut std::io::stdout().lock(),
+        ),
         Some(Command::HashToken {
             name,
             token,
@@ -140,7 +150,11 @@ async fn serve(path: &Path) -> Result<()> {
     // on the first connection.
     let listener_tls = match &cfg.server.tls {
         Some(tls_cfg) => Some(axum_server::tls_rustls::RustlsConfig::from_config(
-            std::sync::Arc::new(tls::server_config(&tls_cfg.cert_file, &tls_cfg.key_file)?),
+            std::sync::Arc::new(tls::listener_config(
+                &tls_cfg.cert_file,
+                &tls_cfg.key_file,
+                tls_cfg.client_ca_file.as_deref(),
+            )?),
         )),
         None => None,
     };
@@ -164,6 +178,17 @@ async fn serve(path: &Path) -> Result<()> {
     }
 
     spawn_reload_on_sighup(state.clone());
+    let maintenance = state.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            let live = maintenance.live().clone();
+            let result = tokio::task::spawn_blocking(move || live.audit.prune()).await;
+            if !matches!(result, Ok(Ok(()))) {
+                tracing::error!("audit history cleanup failed");
+            }
+        }
+    });
 
     let controllers = cfg
         .controller_list()
@@ -276,7 +301,7 @@ fn hash_token(
         (None, false) => None,
     };
 
-    let (token, generated) = match supplied {
+    let (token, hash, generated) = match supplied {
         Some(t) => {
             match auth::assess_strength(&t) {
                 Ok(bits) => tracing::info!("custom key accepted (~{bits:.0} bits of entropy)"),
@@ -293,12 +318,15 @@ fn hash_token(
                     );
                 }
             }
-            (t, false)
+            let hash = auth::hash_token(&t)?;
+            (t, hash, false)
         }
-        None => (auth::generate_token()?.0, true),
+        None => {
+            let (token, hash) = auth::generate_token()?;
+            (token, hash, true)
+        }
     };
 
-    let hash = auth::hash_token(&token)?;
     println!("Add this to your config.toml:\n");
     println!("[[tokens]]");
     println!("name = \"{name}\"");
@@ -339,7 +367,7 @@ async fn healthcheck(url: &str, insecure: bool) -> Result<()> {
         ..Default::default()
     };
     let client = reqwest::Client::builder()
-        .use_preconfigured_tls(tls::client_config(&tls_cfg)?)
+        .tls_backend_preconfigured(tls::client_config(&tls_cfg)?)
         .timeout(Duration::from_secs(5))
         .build()
         .context("failed to build the healthcheck client")?;
@@ -418,9 +446,23 @@ fn check_config(path: &Path) -> Result<()> {
             hook.events.len()
         );
     }
+    println!("\n  client profiles ({}):", cfg.client_profiles.len());
+    for p in &cfg.client_profiles {
+        println!(
+            "    {} ({}) {:?}, {} presets, custom={}",
+            p.id,
+            p.name,
+            p.interface,
+            p.voucher_presets.len(),
+            p.allow_custom_vouchers
+        );
+    }
     println!("\n  tokens ({}):", cfg.tokens.len());
     for t in &cfg.tokens {
         auth::load_hash_check(&t.hash)?;
+        if let Some(profile) = &t.client_profile {
+            println!("    configuration profile={profile}");
+        }
         let controller = if multi {
             format!(
                 " controller={}",
@@ -487,6 +529,17 @@ async fn doctor(path: &Path) -> Result<()> {
         }
     }
 
+    println!("\n  client profiles ({}):", cfg.client_profiles.len());
+    for p in &cfg.client_profiles {
+        println!(
+            "    {} ({}) {:?}, {} presets, custom={}",
+            p.id,
+            p.name,
+            p.interface,
+            p.voucher_presets.len(),
+            p.allow_custom_vouchers
+        );
+    }
     println!("\n  tokens ({}):", cfg.tokens.len());
     let now = time::OffsetDateTime::now_utc();
     for t in &cfg.tokens {

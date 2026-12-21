@@ -35,6 +35,7 @@ pub struct Live {
     pub limits: Limits,
     pub rate: RateLimits,
     pub voucher_quota: VoucherQuota,
+    expiries: Vec<OffsetDateTime>,
     pub attribution: AttributionConfig,
     /// Stored create responses for `Idempotency-Key` replays. Reset by a
     /// reload, which turns a replay into an ordinary create — the safe
@@ -43,11 +44,15 @@ pub struct Live {
     /// Where audit records go beyond the log stream. In `Live` so a reload
     /// can repoint the file or webhook without a restart.
     pub audit: AuditSink,
+    pub journal: Option<std::sync::Mutex<crate::journal::JournalStore>>,
+    pub journal_include_codes: bool,
     pub token_count: usize,
+    pub client_profiles: Vec<crate::client_config::ClientProfile>,
 }
 
 impl Live {
     pub fn build(cfg: &Config) -> Result<Self> {
+        crate::client_config::validate_profiles(cfg)?;
         let mut upstreams = HashMap::new();
         for c in cfg.controller_list() {
             upstreams.insert(
@@ -66,11 +71,21 @@ impl Live {
             default_controller: cfg.default_controller_name().to_string(),
             limits: cfg.limits.clone(),
             rate: RateLimits::from_config(cfg),
-            voucher_quota: VoucherQuota::from_config(cfg),
+            voucher_quota: VoucherQuota::from_config(cfg)?,
+            expiries: cfg.tokens.iter().filter_map(|t| t.expires_at).collect(),
             attribution: cfg.attribution.clone(),
             idempotency: IdempotencyCache::default(),
             audit: AuditSink::from_config(&cfg.audit)?,
+            journal: cfg
+                .journal
+                .sqlite
+                .as_ref()
+                .map(|path| crate::journal::JournalStore::open(path, cfg.journal.max_entries))
+                .transpose()?
+                .map(std::sync::Mutex::new),
+            journal_include_codes: cfg.journal.include_codes,
             token_count: cfg.tokens.len(),
+            client_profiles: cfg.client_profiles.clone(),
         })
     }
 
@@ -94,6 +109,14 @@ impl Live {
     }
 
     /// Every configured upstream, by controller name.
+    pub fn expiring_within_week(&self) -> usize {
+        let now = OffsetDateTime::now_utc();
+        self.expiries
+            .iter()
+            .filter(|&&date| date > now && date <= now + time::Duration::days(7))
+            .count()
+    }
+
     pub fn upstreams(&self) -> &HashMap<String, Upstream> {
         &self.upstreams
     }
@@ -112,6 +135,9 @@ pub struct AppState {
     /// read path lock-free, which matters because it is on every request while
     /// writes happen only on SIGHUP.
     live: ArcSwap<Live>,
+    // Shared across reloads. A cancelled request must not release its slot
+    // while the blocking task is still using Argon2 memory.
+    verification: Arc<tokio::sync::Semaphore>,
     pub schema: ProxySchema,
     pub metrics: Metrics,
     /// Cached upstream reachability, backing `/readyz`. Lives here rather
@@ -132,6 +158,7 @@ impl AppState {
     pub fn with_path(cfg: &Config, config_path: Option<PathBuf>) -> Result<SharedState> {
         Ok(Arc::new(Self {
             live: ArcSwap::from_pointee(Live::build(cfg)?),
+            verification: Arc::new(tokio::sync::Semaphore::new(4)),
             schema: graphql::schema(),
             metrics: Metrics::default(),
             readiness: Readiness::default(),
@@ -155,7 +182,13 @@ impl AppState {
             .context("no config file to reload — this proxy was configured from the environment")?;
         let cfg =
             Config::load(Some(path)).context("reload rejected, keeping the previous config")?;
-        let live = Live::build(&cfg).context("reload rejected, keeping the previous config")?;
+        self.replace(&cfg)
+    }
+
+    /// Publish a complete snapshot after successful construction. The desktop
+    /// worker supplies its own validated settings without writing keys to TOML.
+    pub fn replace(&self, cfg: &Config) -> Result<usize> {
+        let live = Live::build(cfg).context("reload rejected, keeping the previous config")?;
         let count = live.token_count;
         self.live.store(Arc::new(live));
         Ok(count)
@@ -168,8 +201,12 @@ impl AppState {
 /// `Caller` cannot be reached anonymously.
 #[derive(Clone)]
 pub struct Caller {
+    /// Keep authorization, routing, quotas and audit on one generation.
+    pub(crate) live: Arc<Live>,
     pub token: Arc<TokenConfig>,
     pub ceilings: Ceilings,
+    /// Snapshot from the same configuration that authenticated this request.
+    pub client_profile: Option<crate::client_config::ClientProfile>,
 }
 
 impl Caller {
@@ -204,7 +241,11 @@ impl Caller {
         match live.rate.check(&self.token) {
             Ok(()) => Ok(()),
             Err(retry_after) => {
-                live.audit.rejected(action, "rate_limited", 429);
+                // REST records the precise outcome in finish(). GraphQL
+                // aggregates the document, so keep its per-field denial.
+                if action.starts_with("graphql:") {
+                    live.audit.denied(self.name(), action, "rate_limited", 429);
+                }
                 Err(ProxyError::RateLimited { retry_after })
             }
         }
@@ -216,14 +257,23 @@ impl Caller {
     /// and before the upstream call (so an over-quota request never reaches
     /// the console). The caller of this is responsible for refunding when the
     /// upstream create then fails.
-    pub fn charge_vouchers(&self, live: &Live, count: u32, action: &str) -> Result<(), ProxyError> {
+    pub fn charge_vouchers(
+        &self,
+        live: &Live,
+        count: u32,
+        action: &str,
+    ) -> Result<OffsetDateTime, ProxyError> {
+        let charged_at = OffsetDateTime::now_utc();
         match live
             .voucher_quota
-            .try_charge(&self.token, count, OffsetDateTime::now_utc())
+            .try_charge(&self.token, count, charged_at)
         {
-            Ok(()) => Ok(()),
+            Ok(()) => Ok(charged_at),
             Err(retry_after) => {
-                live.audit.rejected(action, "daily_quota_exceeded", 429);
+                if action.starts_with("graphql:") {
+                    live.audit
+                        .denied(self.name(), action, "daily_quota_exceeded", 429);
+                }
                 Err(ProxyError::DailyQuotaExceeded { retry_after })
             }
         }
@@ -273,7 +323,7 @@ impl FromRequestParts<SharedState> for Caller {
         parts: &mut Parts,
         state: &SharedState,
     ) -> Result<Self, Self::Rejection> {
-        let live = state.live();
+        let live = state.live.load_full();
 
         // Charged before the token is even read. Verifying a wrong token runs
         // Argon2 against every configured hash and is deliberately never
@@ -303,7 +353,28 @@ impl FromRequestParts<SharedState> for Caller {
             return Err(ProxyError::Unauthorized);
         };
 
-        let Some(token) = live.auth.authenticate(presented) else {
+        let verified = if let Some(hit) = live.auth.cached(presented) {
+            Some(hit)
+        } else {
+            let Ok(slot) = state.verification.clone().try_acquire_owned() else {
+                live.audit.rejected(matched_route(parts), "auth_busy", 429);
+                state
+                    .metrics
+                    .record_request("-", matched_route(parts), "auth_busy");
+                return Err(ProxyError::RateLimited {
+                    retry_after: std::time::Duration::from_secs(1),
+                });
+            };
+            let snapshot = live.clone();
+            let value = zeroize::Zeroizing::new(presented.to_owned());
+            tokio::task::spawn_blocking(move || {
+                let _slot = slot;
+                snapshot.auth.authenticate(&value)
+            })
+            .await
+            .context("token verification task failed")?
+        };
+        let Some(token) = verified else {
             live.audit.rejected(parts.uri.path(), "unknown_token", 401);
             state
                 .metrics
@@ -316,7 +387,8 @@ impl FromRequestParts<SharedState> for Caller {
         if let Some(expiry) = token.expires_at {
             let now = OffsetDateTime::now_utc();
             if token.is_expired_at(now) {
-                live.audit.rejected(parts.uri.path(), "token_expired", 401);
+                live.audit
+                    .denied(&token.name, matched_route(parts), "token_expired", 401);
                 state
                     .metrics
                     .record_request(&token.name, matched_route(parts), "token_expired");
@@ -332,7 +404,17 @@ impl FromRequestParts<SharedState> for Caller {
             max_vouchers: token.effective_max_vouchers(&live.limits),
             max_validity_minutes: token.effective_max_validity(&live.limits),
         };
-        Ok(Caller { token, ceilings })
+        let client_profile = token
+            .client_profile
+            .as_ref()
+            .and_then(|id| live.client_profiles.iter().find(|p| &p.id == id))
+            .cloned();
+        Ok(Caller {
+            live,
+            token,
+            ceilings,
+            client_profile,
+        })
     }
 }
 
@@ -375,6 +457,7 @@ mod tests {
             rate_limit_per_minute: None,
             max_vouchers_per_day: None,
             controller: controller.map(str::to_string),
+            client_profile: None,
             revoke_own_only: false,
             expires_at: None,
         }
@@ -394,8 +477,18 @@ mod tests {
             limits: Limits::default(),
             attribution: Default::default(),
             audit: Default::default(),
+            journal: Default::default(),
+            client_profiles: Vec::new(),
             tokens: vec![token(None)],
         }
+    }
+
+    #[test]
+    fn unavailable_journal_prevents_starting_the_service() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config();
+        cfg.journal.sqlite = Some(dir.path().to_owned());
+        assert!(Live::build(&cfg).is_err());
     }
 
     #[test]
@@ -421,10 +514,34 @@ mod tests {
     fn a_config_without_controllers_cannot_build_a_live() {
         let mut cfg = config();
         cfg.controller = None;
-        let err = match Live::build(&cfg) {
-            Err(e) => e,
-            Ok(_) => panic!("a Live without controllers must not build"),
-        };
+        let err = Live::build(&cfg)
+            .err()
+            .expect("a Live without controllers must not build");
         assert!(err.to_string().contains("no controller configured"));
+    }
+    #[tokio::test]
+    async fn saturated_verification_pool_preserves_the_fast_path() {
+        let mut cfg = config();
+        let (token, hash) = crate::auth::generate_token().unwrap();
+        cfg.tokens[0].hash = hash;
+        let state = AppState::new(&cfg).unwrap();
+        let _slots = state.verification.acquire_many(4).await.unwrap();
+        let (mut parts, _) = axum::http::Request::builder()
+            .header("x-api-key", &token)
+            .body(())
+            .unwrap()
+            .into_parts();
+        assert!(matches!(
+            Caller::from_request_parts(&mut parts, &state).await,
+            Err(ProxyError::RateLimited { .. })
+        ));
+        state.live().auth.authenticate(&token).unwrap();
+        let caller = Caller::from_request_parts(&mut parts, &state)
+            .await
+            .unwrap();
+        cfg.tokens[0].name = "replacement".into();
+        state.replace(&cfg).unwrap();
+        assert_eq!(caller.name(), "t");
+        assert!(!Arc::ptr_eq(&caller.live, &state.live()));
     }
 }

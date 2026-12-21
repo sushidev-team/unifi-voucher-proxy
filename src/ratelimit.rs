@@ -123,6 +123,8 @@ mod tests {
             },
             attribution: Default::default(),
             audit: Default::default(),
+            journal: Default::default(),
+            client_profiles: Vec::new(),
             tokens: vec![TokenConfig {
                 name: "phone".into(),
                 hash: "$argon2id$v=19$m=1,t=1,p=1$c2FsdA$aGFzaA".into(),
@@ -133,6 +135,7 @@ mod tests {
                 rate_limit_per_minute: per_token,
                 max_vouchers_per_day: None,
                 controller: None,
+                client_profile: None,
                 revoke_own_only: false,
                 expires_at: None,
             }],

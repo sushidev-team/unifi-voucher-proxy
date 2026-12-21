@@ -13,6 +13,7 @@
 //! into an ordinary create — the safe direction to fail in.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -34,6 +35,10 @@ const MAX_ENTRIES: usize = 4096;
 /// client's response, and a client cannot probe what keys other clients used.
 #[derive(Debug)]
 pub struct IdempotencyCache {
+    // Bounded lock stripes serialize a retry with its first create, including
+    // the upstream await. Unrelated requests usually use different stripes.
+    stripes: Box<[tokio::sync::Mutex<()>]>,
+    routing: RandomState,
     entries: Mutex<HashMap<(String, String), Entry>>,
     ttl: Duration,
     max_entries: usize,
@@ -56,7 +61,10 @@ impl Default for IdempotencyCache {
 impl IdempotencyCache {
     /// The knobs exist for tests; production uses [`Default`].
     fn bounded(ttl: Duration, max_entries: usize) -> Self {
+        assert!(max_entries > 0);
         Self {
+            stripes: (0..256).map(|_| tokio::sync::Mutex::new(())).collect(),
+            routing: RandomState::new(),
             entries: Mutex::new(HashMap::new()),
             ttl,
             max_entries,
@@ -80,6 +88,21 @@ impl IdempotencyCache {
             ));
         }
         Ok(())
+    }
+
+    /// Hold the guard from lookup through store. Cancellation releases it.
+    pub async fn lock(&self, token: &str, key: &str) -> tokio::sync::MutexGuard<'_, ()> {
+        let index = self.routing.hash_one((token, key)) as usize % self.stripes.len();
+        self.stripes[index].lock().await
+    }
+
+    /// Include the destination in the fingerprint on both API surfaces.
+    pub fn request_hash(site: &str, body: &Value) -> [u8; 32] {
+        Sha256::new()
+            .chain_update(site)
+            .chain_update(Self::body_hash(body))
+            .finalize()
+            .into()
     }
 
     /// Canonical fingerprint of a request body.
@@ -125,13 +148,13 @@ impl IdempotencyCache {
             let ttl = self.ttl;
             entries.retain(|_, e| e.stored_at.elapsed() < ttl);
             if entries.len() >= self.max_entries {
-                if let Some(oldest) = entries
+                let oldest = entries
                     .iter()
                     .min_by_key(|(_, e)| e.stored_at)
-                    .map(|(k, _)| k.clone())
-                {
-                    entries.remove(&oldest);
-                }
+                    .expect("full cache with a positive capacity")
+                    .0
+                    .clone();
+                entries.remove(&oldest);
             }
         }
         entries.insert(
@@ -231,6 +254,33 @@ mod tests {
             cache.lookup("t", "k3", &hash(&body)).unwrap(),
             Some(json!({"n": 3}))
         );
+    }
+
+    #[test]
+    fn a_full_cache_reclaims_expired_entries_before_evicting_live_responses() {
+        let ttl = Duration::from_secs(60);
+        let cache = IdempotencyCache::bounded(ttl, 2);
+        let body = json!({});
+        cache.store("t", "expired", hash(&body), &json!({"n": 1}));
+        cache.store("t", "live", hash(&body), &json!({"n": 2}));
+        cache
+            .entries
+            .lock()
+            .unwrap()
+            .get_mut(&("t".into(), "expired".into()))
+            .unwrap()
+            .stored_at = Instant::now() - ttl - Duration::from_secs(1);
+        cache.store("t", "new", hash(&body), &json!({"n": 3}));
+        assert_eq!(cache.lookup("t", "expired", &hash(&body)).unwrap(), None);
+        assert_eq!(
+            cache.lookup("t", "live", &hash(&body)).unwrap(),
+            Some(json!({"n": 2}))
+        );
+        assert_eq!(
+            cache.lookup("t", "new", &hash(&body)).unwrap(),
+            Some(json!({"n": 3}))
+        );
+        assert_eq!(cache.entries.lock().unwrap().len(), 2);
     }
 
     #[test]

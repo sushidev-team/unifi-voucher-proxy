@@ -66,12 +66,28 @@ pub fn spec() -> Value {
             "403": { "description": "Scope or site not granted to this token" },
             "429": { "description": "Rate limit or daily quota exhausted; Retry-After says when to come back", "headers": { "Retry-After": { "schema": { "type": "integer" } } } }
         });
-        if let (Value::Object(b), Value::Object(e)) = (&mut base, extra) {
-            b.extend(e);
+        let responses = base.as_object_mut().expect("error response object");
+        for (code, response) in extra.as_object().expect("operation response object") {
+            responses.insert(code.clone(), response.clone());
         }
         base
     };
 
+    let journal = json!({
+        "get": {
+            "summary": "Optional server-readable journal. Requires vouchers:read and a managed profile. Filtered by profile, controller and allowed sites.",
+            "security": secured(),
+            "parameters": [{"name":"X-Journal-Scope","in":"header","required":true,"schema":{"type":"string","pattern":"^[0-9a-f]{64}$"}},{"name":"after","in":"query","schema":{"type":"integer","minimum":0,"default":0}}],
+            "responses": err_responses(json!({"200":{"description":"{profileUuid,scope,encryption:none,items:[{sequence,event}],cursor}; max 100, Cache-Control: no-store"}}))
+        },
+        "post": {
+            "summary":"Append client observations to the optional journal; not a trusted audit of controller activity. Codes require explicit operator opt-in.",
+            "security": secured(),
+            "parameters":[{"name":"X-Journal-Scope","in":"header","required":true,"schema":{"type":"string","pattern":"^[0-9a-f]{64}$"}}],
+                    "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["entries"],"additionalProperties":false,"properties":{"entries":{"type":"array","minItems":1,"maxItems":100,"items":{"type":"object","required":["id","site","action","at"],"additionalProperties":false,"properties":{"id":{"type":"string","format":"uuid"},"site":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,128}$"},"action":{"enum":["observed","created","revoked"]},"at":{"type":"string","format":"date-time","maxLength":64},"code":{"type":"string","maxLength":128}}}}}}}}},
+            "responses":err_responses(json!({"204":{"description":"Accepted or identical retry"},"400":{"description":"Invalid event"},"409":{"description":"Event id reused with changed contents"},"507":{"description":"Per-profile journal capacity reached; no history silently removed"}}))
+        }
+    });
     json!({
         "openapi": "3.1.0",
         "info": {
@@ -158,6 +174,14 @@ pub fn spec() -> Value {
                     "responses": err_responses(json!({ "200": { "description": "Revoked" } }))
                 }
             },
+            "/proxy/config": {
+                "get": {
+                    "summary": "This token's versioned app configuration, permissions and limits. Read-only; never includes secrets or other profiles.",
+                    "security": secured(),
+                    "responses": err_responses(json!({ "200": { "description": "schemaVersion=1, revision, managed, profile, permissions, limits and optional journal capability (profileUuid, encryption=none, includeCodes); Cache-Control: no-store" } }))
+                }
+            },
+            "/proxy/journal":journal,
             "/graphql": {
                 "post": {
                     "summary": "The same operations as GraphQL. SDL at GET /graphql/schema.",
@@ -186,6 +210,16 @@ mod tests {
         assert_eq!(doc["openapi"], "3.1.0");
         assert_eq!(doc["info"]["version"], env!("CARGO_PKG_VERSION"));
         assert!(doc["paths"].is_object());
+        for method in ["get", "post"] {
+            assert_eq!(
+                doc["paths"]["/proxy/journal"][method]["parameters"][0]["name"],
+                "X-Journal-Scope"
+            );
+            assert_eq!(
+                doc["paths"]["/proxy/journal"][method]["parameters"][0]["required"],
+                true
+            );
+        }
         assert!(doc["components"]["schemas"]["CreateVoucherRequest"].is_object());
     }
 
@@ -198,6 +232,8 @@ mod tests {
             "/healthz",
             "/readyz",
             "/proxy/info",
+            "/proxy/config",
+            "/proxy/journal",
             "/openapi.json",
             "/graphql",
             "/graphql/schema",
@@ -209,7 +245,7 @@ mod tests {
         }
         // And nothing more: an undocumented extra path would mean the proxy
         // grew surface this document hides.
-        assert_eq!(paths.len(), 9);
+        assert_eq!(paths.len(), 11);
     }
 
     #[test]

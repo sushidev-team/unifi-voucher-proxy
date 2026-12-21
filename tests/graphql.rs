@@ -82,6 +82,7 @@ async fn harness(build: impl FnOnce(&mut TokenConfig)) -> Harness {
         rate_limit_per_minute: Some(0),
         max_vouchers_per_day: None,
         controller: None,
+        client_profile: None,
         revoke_own_only: false,
         expires_at: None,
     };
@@ -103,16 +104,19 @@ async fn harness(build: impl FnOnce(&mut TokenConfig)) -> Harness {
             rate_limit_per_minute: 0,
             rate_limit_per_ip_per_minute: 0,
             max_vouchers_per_day: 0,
+            quota_sqlite: None,
         },
         attribution: Default::default(),
         audit: Default::default(),
+        journal: Default::default(),
+        client_profiles: Vec::new(),
         tokens: vec![token_cfg],
     };
 
     let state = AppState::new(&cfg).unwrap();
     let app = routes::router(state, cfg.server.max_body_bytes);
     Harness {
-        server: TestServer::new(app).unwrap(),
+        server: TestServer::new(app),
         token,
         upstream,
     }
@@ -545,6 +549,8 @@ async fn the_playground_is_served_when_it_is_switched_on() {
         limits: Limits::default(),
         attribution: Default::default(),
         audit: Default::default(),
+        journal: Default::default(),
+        client_profiles: Vec::new(),
         tokens: vec![TokenConfig {
             name: "test-client".into(),
             hash,
@@ -555,13 +561,14 @@ async fn the_playground_is_served_when_it_is_switched_on() {
             rate_limit_per_minute: Some(0),
             max_vouchers_per_day: None,
             controller: None,
+            client_profile: None,
             revoke_own_only: false,
             expires_at: None,
         }],
     };
     let state = AppState::new(&cfg).unwrap();
     let app = routes::router_with(state, &cfg.server);
-    let server = TestServer::new(app).unwrap();
+    let server = TestServer::new(app);
 
     let res = server.get("/graphql").add_header("x-api-key", &token).await;
     res.assert_status_ok();
@@ -728,6 +735,8 @@ async fn graphql_stamps_and_enforces_ownership_like_rest() {
             stamp_token_name: true,
         },
         audit: Default::default(),
+        journal: Default::default(),
+        client_profiles: Vec::new(),
         tokens: vec![TokenConfig {
             name: "test-client".into(),
             hash,
@@ -738,13 +747,14 @@ async fn graphql_stamps_and_enforces_ownership_like_rest() {
             rate_limit_per_minute: Some(0),
             max_vouchers_per_day: None,
             controller: None,
+            client_profile: None,
             revoke_own_only: true,
             expires_at: None,
         }],
     };
     let state = AppState::new(&cfg).unwrap();
     let h = Harness {
-        server: TestServer::new(routes::router(state, cfg.server.max_body_bytes)).unwrap(),
+        server: TestServer::new(routes::router(state, cfg.server.max_body_bytes)),
         token,
         upstream,
     };

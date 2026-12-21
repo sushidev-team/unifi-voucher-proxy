@@ -21,6 +21,9 @@
 //!   * vouchers carry no `expiresAt`
 //!   * the list endpoint ignores paging beyond `limit`
 
+#[path = "fake_controller/guest.rs"]
+mod guest;
+
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -60,6 +63,14 @@ struct Cli {
     /// Print the certificate fingerprint and exit — the value to pin.
     #[arg(long)]
     print_fingerprint: bool,
+
+    /// Enable a local test device and browser walkthrough on this loopback port.
+    #[arg(long, value_parser=clap::value_parser!(u16).range(1024..))]
+    portal_demo: Option<u16>,
+
+    /// Redirect the test device to a future local portal on 127.0.0.1.
+    #[arg(long, requires = "portal_demo")]
+    portal_url: Option<String>,
 }
 
 #[derive(Clone)]
@@ -90,6 +101,7 @@ impl Voucher {
 
 struct Console {
     cfg: Cli,
+    access: RwLock<guest::Access>,
     vouchers: RwLock<HashMap<String, Vec<Voucher>>>,
     next: AtomicU64,
 }
@@ -273,11 +285,11 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let bind = cfg.bind;
-    let api_key = cfg.api_key.clone();
     let state: Shared = Arc::new(Console {
         cfg,
         vouchers: RwLock::new(HashMap::new()),
         next: AtomicU64::new(1),
+        access: Default::default(),
     });
 
     const API: &str = "/proxy/network/integration/v1";
@@ -290,25 +302,44 @@ async fn main() -> anyhow::Result<()> {
         .route(
             &format!("{API}/sites/{{site}}/hotspot/vouchers/{{id}}"),
             get(get_voucher).delete(delete_voucher),
-        )
-        .with_state(state);
+        );
+    let app = if state.cfg.portal_demo.is_some() {
+        anyhow::ensure!(
+            bind.ip().is_loopback() && bind.port() != 0,
+            "demo requires a loopback controller with a fixed port"
+        );
+        guest::api(app)
+    } else {
+        app
+    }
+    .with_state(state.clone());
 
     println!("fake UniFi console on https://{bind}");
-    println!("  api key      {api_key}");
+    println!("  api key      configured (hidden)");
     println!("  fingerprint  {fingerprint}");
     println!();
     println!("Point the proxy at it:");
     println!("  UVP_CONTROLLER__HOST=https://{bind} \\");
-    println!("  UVP_CONTROLLER__API_KEY={api_key} \\");
+    println!("  UVP_CONTROLLER__API_KEY=<configured test key> \\");
     println!("  UVP_CONTROLLER__TLS__FINGERPRINT_SHA256={fingerprint} \\");
     println!("    unifi-voucher-proxy serve --config config.toml");
 
-    axum_server::bind_rustls(
+    let server = axum_server::bind_rustls(
         bind,
-        axum_server::tls_rustls::RustlsConfig::from_der(vec![der], cert.key_pair.serialize_der())
-            .await?,
+        axum_server::tls_rustls::RustlsConfig::from_der(
+            vec![der],
+            cert.signing_key.serialize_der(),
+        )
+        .await?,
     )
-    .serve(app.into_make_service())
-    .await?;
+    .serve(app.into_make_service());
+    if let Some(port) = state.cfg.portal_demo {
+        tokio::select! {
+            result=server=>result?,
+            result=guest::serve(state,fingerprint,port)=>result?,
+        }
+    } else {
+        server.await?;
+    }
     Ok(())
 }

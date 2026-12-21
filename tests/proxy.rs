@@ -56,6 +56,7 @@ async fn harness_with(
         rate_limit_per_minute: Some(0),
         max_vouchers_per_day: None,
         controller: None,
+        client_profile: None,
         revoke_own_only: false,
         expires_at: None,
     };
@@ -77,9 +78,12 @@ async fn harness_with(
             rate_limit_per_minute: 0,
             rate_limit_per_ip_per_minute: 0,
             max_vouchers_per_day: 0,
+            quota_sqlite: None,
         },
         attribution: Default::default(),
         audit: Default::default(),
+        journal: Default::default(),
+        client_profiles: Vec::new(),
         tokens: vec![token_cfg],
     };
     build_cfg(&mut cfg);
@@ -87,7 +91,7 @@ async fn harness_with(
     let state = AppState::new(&cfg).unwrap();
     let app = routes::router_with(state.clone(), &cfg.server);
     Harness {
-        server: TestServer::new(app).unwrap(),
+        server: TestServer::new(app),
         token,
         upstream,
         state,
@@ -185,6 +189,26 @@ async fn healthz_needs_no_token_and_says_nothing_useful() {
     let body: Value = res.json();
     assert_eq!(body["status"], "ok");
     assert!(!body.to_string().contains(UPSTREAM_KEY));
+}
+
+#[tokio::test]
+async fn desktop_diagnostics_are_isolated_and_metrics_count_upcoming_expiry() {
+    let h = harness(|t| {
+        t.expires_at = Some(time::OffsetDateTime::now_utc() + time::Duration::days(3));
+    })
+    .await;
+    let probes = TestServer::new(routes::diagnostic_router(h.state.clone()));
+    probes.get("/healthz").await.assert_status_ok();
+    probes
+        .get("/readyz")
+        .await
+        .assert_status_service_unavailable();
+    for path in ["/proxy/info", "/metrics", "/graphql"] {
+        probes.get(path).await.assert_status_not_found();
+    }
+    let metrics = TestServer::new(routes::metrics_router(h.state));
+    let body = metrics.get("/metrics").await.text();
+    assert!(body.lines().any(|line| line == "uvp_tokens_expiring_7d 1"));
 }
 
 // --- the key stays home ----------------------------------------------------
@@ -517,9 +541,12 @@ async fn ip_limited_harness(per_ip: u32) -> TestServer {
             rate_limit_per_minute: 0,
             rate_limit_per_ip_per_minute: per_ip,
             max_vouchers_per_day: 0,
+            quota_sqlite: None,
         },
         attribution: Default::default(),
         audit: Default::default(),
+        journal: Default::default(),
+        client_profiles: Vec::new(),
         tokens: vec![TokenConfig {
             name: "test-client".into(),
             hash,
@@ -530,6 +557,7 @@ async fn ip_limited_harness(per_ip: u32) -> TestServer {
             rate_limit_per_minute: Some(0),
             max_vouchers_per_day: None,
             controller: None,
+            client_profile: None,
             revoke_own_only: false,
             expires_at: None,
         }],
@@ -540,7 +568,6 @@ async fn ip_limited_harness(per_ip: u32) -> TestServer {
     TestServer::builder()
         .http_transport()
         .build(app.into_make_service_with_connect_info::<std::net::SocketAddr>())
-        .unwrap()
 }
 
 #[tokio::test]
@@ -801,7 +828,7 @@ async fn caller_chosen_path_segments_cannot_grow_the_metrics_map() {
 #[tokio::test]
 async fn the_metrics_endpoint_reports_what_the_proxy_recorded() {
     let h = default_harness().await;
-    let metrics = TestServer::new(routes::metrics_router(h.state.clone())).unwrap();
+    let metrics = TestServer::new(routes::metrics_router(h.state.clone()));
 
     h.server
         .get("/proxy/info")
@@ -823,7 +850,7 @@ async fn the_metrics_endpoint_reports_what_the_proxy_recorded() {
 #[tokio::test]
 async fn the_metrics_listener_serves_nothing_but_metrics() {
     let h = default_harness().await;
-    let metrics = TestServer::new(routes::metrics_router(h.state.clone())).unwrap();
+    let metrics = TestServer::new(routes::metrics_router(h.state.clone()));
 
     // It is a second socket on purpose; it must not become a second way into
     // the proxy. Nothing from the main router is reachable here.
@@ -838,7 +865,7 @@ async fn the_metrics_listener_serves_nothing_but_metrics() {
 #[tokio::test]
 async fn metrics_never_carry_a_token_value_only_its_name() {
     let h = default_harness().await;
-    let metrics = TestServer::new(routes::metrics_router(h.state.clone())).unwrap();
+    let metrics = TestServer::new(routes::metrics_router(h.state.clone()));
 
     h.server
         .get("/proxy/info")
@@ -862,7 +889,7 @@ async fn metrics_never_carry_a_token_value_only_its_name() {
 #[tokio::test]
 async fn every_metric_the_module_exposes_is_actually_fed() {
     let h = default_harness().await;
-    let metrics = TestServer::new(routes::metrics_router(h.state.clone())).unwrap();
+    let metrics = TestServer::new(routes::metrics_router(h.state.clone()));
 
     Mock::given(method("POST"))
         .and(path(format!("{API}/sites/default/hotspot/vouchers")))
@@ -898,7 +925,7 @@ async fn every_metric_the_module_exposes_is_actually_fed() {
 #[tokio::test]
 async fn a_refused_request_counts_as_refused_not_as_a_voucher() {
     let h = harness(|t| t.max_vouchers_per_request = Some(1)).await;
-    let metrics = TestServer::new(routes::metrics_router(h.state.clone())).unwrap();
+    let metrics = TestServer::new(routes::metrics_router(h.state.clone()));
 
     h.server
         .post(&format!("{API}/sites/default/hotspot/vouchers"))
@@ -916,7 +943,7 @@ async fn a_refused_request_counts_as_refused_not_as_a_voucher() {
 #[tokio::test]
 async fn a_policy_refusal_leaves_an_audit_record() {
     let h = harness(|t| t.scopes = vec![Scope::SitesRead]).await;
-    let metrics = TestServer::new(routes::metrics_router(h.state.clone())).unwrap();
+    let metrics = TestServer::new(routes::metrics_router(h.state.clone()));
 
     h.server
         .post(&format!("{API}/sites/default/hotspot/vouchers"))
@@ -955,6 +982,7 @@ async fn a_token_talks_only_to_the_controller_it_names() {
         rate_limit_per_minute: Some(0),
         max_vouchers_per_day: None,
         controller: Some(controller.into()),
+        client_profile: None,
         revoke_own_only: false,
         expires_at: None,
     };
@@ -980,13 +1008,15 @@ async fn a_token_talks_only_to_the_controller_it_names() {
         },
         attribution: Default::default(),
         audit: Default::default(),
+        journal: Default::default(),
+        client_profiles: Vec::new(),
         tokens: vec![
             base_token("hq-ipad", hq_hash, "hq"),
             base_token("branch-ipad", branch_hash, "branch"),
         ],
     };
     let state = AppState::new(&cfg).unwrap();
-    let server = TestServer::new(routes::router(state, cfg.server.max_body_bytes)).unwrap();
+    let server = TestServer::new(routes::router(state, cfg.server.max_body_bytes));
 
     Mock::given(method("GET"))
         .and(path(format!("{API}/sites")))
@@ -1479,7 +1509,12 @@ async fn an_allowed_origin_gets_cors_headers_and_a_working_preflight() {
     );
     let allow_headers = preflight.header("access-control-allow-headers");
     let allow_headers = allow_headers.to_str().unwrap();
-    for needed in ["x-api-key", "authorization", "idempotency-key"] {
+    for needed in [
+        "x-api-key",
+        "authorization",
+        "idempotency-key",
+        "x-journal-scope",
+    ] {
         assert!(allow_headers.contains(needed), "{allow_headers}");
     }
     assert!(h.upstream.received_requests().await.unwrap().is_empty());
@@ -1571,12 +1606,16 @@ async fn the_openapi_document_is_served_to_authenticated_clients_only() {
 // --- the audit file ----------------------------------------------------------
 
 #[tokio::test]
-async fn the_audit_file_records_grants_refusals_and_anonymous_probes() {
+async fn jsonl_and_sqlite_record_grants_refusals_and_anonymous_probes() {
     let dir = tempfile::tempdir().unwrap();
     let audit_path = dir.path().join("audit.jsonl");
+    let database = dir.path().join("audit.sqlite3");
     let h = harness_with(
         |t| t.scopes = vec![Scope::SitesRead],
-        |cfg| cfg.audit.file = Some(audit_path.clone()),
+        |cfg| {
+            cfg.audit.file = Some(audit_path.clone());
+            cfg.audit.sqlite = Some(database.clone());
+        },
     )
     .await;
     Mock::given(method("GET"))
@@ -1613,4 +1652,171 @@ async fn the_audit_file_records_grants_refusals_and_anonymous_probes() {
     // What must never be in it: the token value or the upstream key.
     assert!(!content.contains(&h.token));
     assert!(!content.contains(UPSTREAM_KEY));
+    let connection = rusqlite::Connection::open(&database).unwrap();
+    let mut statement = connection
+        .prepare("SELECT token, action, outcome, status FROM audit_events ORDER BY id")
+        .unwrap();
+    let rows: Vec<(String, String, String, u16)> = statement
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(rows.len(), 3);
+    for (row, line) in rows.iter().zip(&lines) {
+        assert_eq!(row.0, line["token"].as_str().unwrap());
+        assert_eq!(row.1, line["action"].as_str().unwrap());
+        assert_eq!(row.2, line["outcome"].as_str().unwrap());
+        assert_eq!(u64::from(row.3), line["status"].as_u64().unwrap());
+    }
+    let stored = format!("{rows:?}");
+    assert!(!stored.contains(&h.token));
+    assert!(!stored.contains(UPSTREAM_KEY));
+}
+
+#[tokio::test]
+async fn sqlite_records_rest_mutations_and_graphql_documents_without_payloads_or_codes() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("audit.db");
+    let h = harness_with(|_| {}, |cfg| cfg.audit.sqlite = Some(database.clone())).await;
+    Mock::given(method("POST"))
+        .and(path(format!("{API}/sites/default/hotspot/vouchers")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"vouchers":[{"id":"v1","code":"SECRET-VOUCHER-CODE"}]})),
+        )
+        .expect(1)
+        .mount(&h.upstream)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path(format!("{API}/sites/default/hotspot/vouchers/v1")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id":"v1"})))
+        .expect(1)
+        .mount(&h.upstream)
+        .await;
+    h.server
+        .post(&format!("{API}/sites/default/hotspot/vouchers"))
+        .add_header("x-api-key", &h.token)
+        .json(&json!({"name":"PRIVATE-GUEST-NAME", "count":1, "timeLimitMinutes":60}))
+        .await
+        .assert_status_ok();
+    h.server
+        .delete(&format!("{API}/sites/default/hotspot/vouchers/v1"))
+        .add_header("x-api-key", &h.token)
+        .await
+        .assert_status_ok();
+    let rejected: Value = h.server.post("/graphql").add_header("x-api-key", &h.token)
+        .json(&json!({"query":"mutation { createVouchers(siteId: \"default\", input: {name: \"PRIVATE-GUEST-NAME\", timeLimitMinutes: 9999999}) { id } }"})).await.json();
+    assert!(rejected.get("errors").is_some());
+    let connection = rusqlite::Connection::open(&database).unwrap();
+    let rows: Vec<(String, String, Option<u32>, Option<String>)> = connection
+        .prepare("SELECT action, outcome, count, target FROM audit_events ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].0, "vouchers:create");
+    assert_eq!(rows[0].1, "ok");
+    assert_eq!(rows[0].2, Some(1));
+    assert_eq!(rows[1].0, "vouchers:revoke");
+    assert_eq!(rows[1].3.as_deref(), Some("v1"));
+    assert_eq!(rows[2].0, "graphql");
+    assert_eq!(rows[2].1, "graphql_errors");
+    assert_eq!(rows[2].2, None);
+    let stored = format!("{rows:?}");
+    for secret in [
+        &h.token,
+        UPSTREAM_KEY,
+        "SECRET-VOUCHER-CODE",
+        "PRIVATE-GUEST-NAME",
+    ] {
+        assert!(!stored.contains(secret));
+    }
+}
+
+#[tokio::test]
+async fn an_expired_token_with_an_unformattable_timestamp_is_still_refused() {
+    let h = harness(|token| {
+        token.expires_at = Some(
+            (time::OffsetDateTime::now_utc() - time::Duration::days(1))
+                .to_offset(time::UtcOffset::from_hms(0, 0, 1).unwrap()),
+        );
+    })
+    .await;
+    let response = h
+        .server
+        .get("/proxy/info")
+        .add_header("x-api-key", &h.token)
+        .await;
+    assert_eq!(response.status_code(), 401);
+    assert!(response.text().contains("an earlier date"));
+    assert!(h.upstream.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn concurrent_retries_issue_once_and_cannot_replay_on_a_different_site() {
+    let h = default_harness().await;
+    Mock::given(method("POST"))
+        .and(path(format!("{API}/sites/one/hotspot/vouchers")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(std::time::Duration::from_millis(100))
+                .set_body_json(json!({"vouchers":[{"id":"only-once"}]})),
+        )
+        .expect(1)
+        .mount(&h.upstream)
+        .await;
+    h.server
+        .get("/proxy/info")
+        .add_header("x-api-key", &h.token)
+        .await
+        .assert_status_ok();
+    let send = |site: &str| {
+        h.server
+            .post(&format!("{API}/sites/{site}/hotspot/vouchers"))
+            .add_header("x-api-key", &h.token)
+            .add_header("idempotency-key", "same")
+            .json(&json!({"name":"Test","count":1,"timeLimitMinutes":20}))
+    };
+    let (a, b) = tokio::join!(async { send("one").await }, async { send("one").await });
+    a.assert_status_ok();
+    b.assert_status_ok();
+    assert_ne!(
+        a.maybe_header("idempotent-replay"),
+        b.maybe_header("idempotent-replay")
+    );
+    assert_eq!(a.json::<Value>(), b.json::<Value>());
+    send("two")
+        .await
+        .assert_status(axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn cached_clients_continue_during_a_burst_of_cold_verifications() {
+    let _subscriber =
+        tracing::subscriber::set_default(tracing_subscriber::fmt().with_test_writer().finish());
+    tracing::callsite::rebuild_interest_cache();
+    let h = default_harness().await;
+    let warm = || async {
+        h.server
+            .get("/proxy/info")
+            .add_header("x-api-key", &h.token)
+            .await
+    };
+    warm().await.assert_status_ok();
+    let cold = || async {
+        h.server
+            .get("/proxy/info")
+            .add_header("x-api-key", "unknown")
+            .await
+    };
+    let (a, b, c, d, limited, cached) =
+        tokio::join!(biased; cold(),cold(),cold(),cold(),cold(),warm());
+    for r in [a, b, c, d] {
+        r.assert_status_unauthorized();
+    }
+    limited.assert_status(axum::http::StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(limited.header("retry-after"), "1");
+    cached.assert_status_ok();
 }
