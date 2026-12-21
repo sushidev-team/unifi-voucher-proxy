@@ -5,6 +5,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {assertRelease, repo, tag, packages, version, publicKey, signatureAt} from '../scripts/release.mjs';
 import {Fairu, digest, permanent, publishAll} from '../scripts/fairu.mjs';
+import {requireApproval} from '../scripts/require-approval.mjs';
 
 const env = {GITHUB_EVENT_NAME:'release', GITHUB_REPOSITORY:repo, GITHUB_REF:'refs/tags/'+tag, GITHUB_SHA:'a'.repeat(40)};
 const event = {action:'published',repository:{full_name:repo},release:{id:123,published_at:'2026-01-01',tag_name:tag,draft:false,prerelease:false}};
@@ -27,6 +28,17 @@ test('only a published, stable release of this application and revision is eligi
   assert.throws(()=>assertRelease({...event,repository:{full_name:'fork/other'}},env));
 });
 
+test('only explicit owner approval for the selected release environment is accepted',()=>{
+  const approval = {state:'approved', user:{id:3373530}, environments:[{name:'proxy-apple'},{name:'proxy-windows'}]};
+  const other = {...approval,user:{id:12, login:'leganz'}};
+  for (const name of ['proxy-windows','proxy-apple']) requireApproval(name,[approval]);
+  for (const history of [null, [], [other], [approval,other], [{...approval,state:'rejected'}], [{...approval,user:null}]]) {
+    assert.throws(()=>requireApproval('proxy-apple',history));
+  }
+  assert.throws(()=>requireApproval('proxy-updater',[approval]));
+  assert.throws(()=>requireApproval('staging',[{...approval,environments:[{name:'staging'}]}]));
+});
+
 test('ordinary CI is unsigned and release-only jobs separate signing, Fairu and release write access',()=>{
   const workflow = name=>readFileSync(new URL('../../.github/workflows/'+name+'.yml',import.meta.url),'utf8');
   assert.match(JSON.parse(readFileSync(new URL('../package.json',import.meta.url))).scripts.build,/--no-sign/);
@@ -44,6 +56,14 @@ test('ordinary CI is unsigned and release-only jobs separate signing, Fairu and 
   assert.match(publish,/contents: write/);
   assert.doesNotMatch(publish,/checkout@|secrets\.|--clobber/);
   assert.match(workflow('windows-sign'),/environment: proxy-windows/);
+  for (const [job,environment,operation] of [
+    [mac,'proxy-apple','secrets.PROXY_MAC_P12'], [sign,'proxy-updater','secrets.PROXY_TAURI_PRIVATE_KEY'],
+    [upload,'proxy-fairu','1password/load-secrets-action'], [workflow('windows-sign'),'proxy-windows','azure/login@'],
+  ]) {
+    const check = job.indexOf('node desktop/scripts/require-approval.mjs '+environment);
+    assert.ok(check >= 0 && check < job.indexOf(operation));
+    assert.match(job,/actions: read/);
+  }
   for (const step of (release+workflow('windows-sign')).matchAll(/uses: (?!\.\/)(\S+)/g)) assert.match(step[1],/@[a-f0-9]{40}$/);
 });
 

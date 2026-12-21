@@ -8,11 +8,14 @@ Die GitHub-Releases `v*` für den Server starten keine Desktop-Freigabe.
 
 ## Einmalige Einrichtung
 
-Vor dem ersten Release die vier folgenden [GitHub Environments](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments)
-anlegen. Für jedes ausschließlich Tags mit dem Muster `desktop-v*` erlauben,
-Reviews verlangen, Selbstfreigaben und Umgehung durch Administratoren
-deaktivieren. Tags gegen unerlaubtes Erstellen, Verschieben und Löschen
-schützen. Änderungen an Workflows, Abhängigkeiten und Release-Skripten auf
+Die vier [GitHub-Umgebungen](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments)
+lassen ausschließlich Tags mit dem Muster `desktop-v*` zu. Nur das GitHub-Konto
+`leganz` darf die Freigabe erteilen, auch bei selbst gestarteten Releases.
+Administratoren dürfen die Freigabe nicht überspringen. Vor der Signierung und
+dem Fairu-Upload gleicht der Workflow den [Freigabeverlauf des aktuellen Laufs](https://docs.github.com/en/rest/actions/workflow-runs#get-the-review-history-for-a-workflow-run)
+für die jeweilige Umgebung mit der festgelegten Konto-ID ab.
+Nur `leganz` darf die Release-Tags erstellen. Für bestehende Tags sperren die
+Regeln das Verschieben und Löschen. Änderungen an Workflows, Abhängigkeiten und Release-Skripten auf
 `main` vor dem Merge prüfen. Nur kurzlebige GitHub-Runner verwenden.
 Keine privaten Werte als Repository- oder Organisationsgeheimnisse anlegen.
 
@@ -59,8 +62,8 @@ Keine privaten Werte als Repository- oder Organisationsgeheimnisse anlegen.
    ohne Produktionszugriff.
 2. Einen geprüften Commit aus `main` mit dem passenden Tag versehen und ein
    **stabiles GitHub-Release veröffentlichen**, zum Beispiel
-   `desktop-v0.2.2` für Version `0.2.2`. Den Release über die GitHub-Oberfläche
-   oder eine berechtigte GitHub App erstellen. Ein Tag allein, ein Entwurf,
+   `desktop-v0.2.2` für Version `0.2.2`. Den Release als `leganz` über die
+   GitHub-Oberfläche erstellen. Ein Tag allein, ein Entwurf,
    ein Vorabrelease oder ein von `GITHUB_TOKEN` erzeugter Release reicht
    dafür nicht. Die [Release-Pipeline](../.github/workflows/desktop-release.yml)
    ergänzt später Dateien und Notizen. Dafür muss ein nachträgliches Anfügen
