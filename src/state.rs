@@ -30,6 +30,8 @@ pub struct Live {
     pub auth: Authenticator,
     /// One upstream client per configured controller, by name.
     upstreams: HashMap<String, Upstream>,
+    /// A probe in flight during a reload can only update its own snapshot.
+    pub readiness: Readiness,
     /// Where a token without an explicit `controller` field goes.
     default_controller: String,
     pub limits: Limits,
@@ -68,6 +70,7 @@ impl Live {
         Ok(Self {
             auth: Authenticator::new(&cfg.tokens)?,
             upstreams,
+            readiness: Readiness::default(),
             default_controller: cfg.default_controller_name().to_string(),
             limits: cfg.limits.clone(),
             rate: RateLimits::from_config(cfg),
@@ -108,7 +111,7 @@ impl Live {
         })
     }
 
-    /// Every configured upstream, by controller name.
+    /// Active tokens whose expiry is at most seven days away.
     pub fn expiring_within_week(&self) -> usize {
         let now = OffsetDateTime::now_utc();
         self.expiries
@@ -117,6 +120,7 @@ impl Live {
             .count()
     }
 
+    /// Every configured upstream, by controller name.
     pub fn upstreams(&self) -> &HashMap<String, Upstream> {
         &self.upstreams
     }
@@ -140,9 +144,6 @@ pub struct AppState {
     verification: Arc<tokio::sync::Semaphore>,
     pub schema: ProxySchema,
     pub metrics: Metrics,
-    /// Cached upstream reachability, backing `/readyz`. Lives here rather
-    /// than in [`Live`] so a reload does not throw the cache away.
-    pub readiness: Readiness,
     /// Where to re-read on SIGHUP. `None` when the config came from the
     /// environment alone, in which case there is nothing to re-read.
     pub config_path: Option<PathBuf>,
@@ -161,7 +162,6 @@ impl AppState {
             verification: Arc::new(tokio::sync::Semaphore::new(4)),
             schema: graphql::schema(),
             metrics: Metrics::default(),
-            readiness: Readiness::default(),
             config_path,
         }))
     }

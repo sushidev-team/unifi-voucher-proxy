@@ -64,25 +64,30 @@ fn as_int(v: Option<&Value>) -> Option<i64> {
 /// `POST /hotspot/vouchers` answers `{"vouchers": [...]}`, so both are accepted
 /// before falling back to the first list-valued field.
 pub fn list_field(body: &Value) -> Vec<Value> {
+    list_items(body).unwrap_or_default().to_vec()
+}
+
+/// Typed readers borrow the original page instead of copying the JSON tree.
+pub(crate) fn list_items(body: &Value) -> Option<&[Value]> {
     if let Value::Array(items) = body {
-        return items.clone();
+        return Some(items);
     }
-    let Value::Object(map) = body else {
-        return Vec::new();
-    };
-    for key in ["data", "vouchers"] {
+    let map = body.as_object()?;
+    for key in ["data", "vouchers", "sites"] {
         if let Some(Value::Array(items)) = map.get(key) {
-            return items.clone();
+            return Some(items);
         }
     }
-    map.values()
-        .find_map(|v| v.as_array().cloned())
-        .unwrap_or_default()
+    map.values().find_map(Value::as_array).map(Vec::as_slice)
 }
 
 impl Site {
+    pub(crate) fn id_from_json(v: &Value) -> Option<String> {
+        as_str(v.get("id")).or_else(|| as_str(v.get("_id")))
+    }
+
     pub fn from_json(v: &Value) -> Option<Self> {
-        let id = as_str(v.get("id")).or_else(|| as_str(v.get("_id")))?;
+        let id = Self::id_from_json(v)?;
         let name = as_str(v.get("name"))
             .or_else(|| as_str(v.get("internalReference")))
             .or_else(|| as_str(v.get("desc")))
@@ -91,7 +96,8 @@ impl Site {
     }
 
     pub fn list(body: &Value) -> Vec<Self> {
-        list_field(body)
+        list_items(body)
+            .unwrap_or_default()
             .iter()
             .filter_map(Self::from_json)
             .collect()
@@ -104,7 +110,7 @@ impl Site {
 /// object, others wrap it in the same envelopes the list endpoints use — so
 /// the bare shape is tried first and the envelope's first entry after that.
 pub fn single_voucher(body: &Value) -> Option<Voucher> {
-    Voucher::from_json(body).or_else(|| Voucher::list(body).into_iter().next())
+    Voucher::from_json(body).or_else(|| list_items(body)?.iter().find_map(Voucher::from_json))
 }
 
 impl Voucher {
@@ -127,7 +133,8 @@ impl Voucher {
     }
 
     pub fn list(body: &Value) -> Vec<Self> {
-        list_field(body)
+        list_items(body)
+            .unwrap_or_default()
             .iter()
             .filter_map(Self::from_json)
             .collect()
@@ -174,6 +181,10 @@ mod tests {
         let created = json!({"vouchers": [{"id": "v2", "code": "0987654321"}]});
         assert_eq!(Voucher::list(&paged)[0].id, "v1");
         assert_eq!(Voucher::list(&created)[0].id, "v2");
+        assert_eq!(
+            list_field(&created),
+            created["vouchers"].as_array().unwrap().as_slice()
+        );
     }
 
     #[test]

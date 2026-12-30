@@ -245,6 +245,36 @@ async fn graphql_does_not_bypass_site_scoping() {
 }
 
 #[tokio::test]
+async fn graphql_voucher_pages_use_the_same_bounds_as_rest() {
+    let h = default_harness().await;
+    Mock::given(method("GET"))
+        .and(path(format!("{API}/sites/default/hotspot/vouchers")))
+        .and(wiremock::matchers::query_param("limit", "3"))
+        .and(wiremock::matchers::query_param("offset", "1000"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":[{"id":"v1001"}]})))
+        .expect(1)
+        .mount(&h.upstream)
+        .await;
+
+    let query = r#"query Page($size: Int!, $start: Int!) {
+      vouchers(siteId: "default", limit: $size, offset: $start) { id }
+    }"#;
+    let res = h.gql_vars(query, json!({"size":3,"start":1000})).await;
+    assert_eq!(res["data"]["vouchers"], json!([{"id":"v1001"}]), "{res}");
+    for (limit, offset) in [(0, 0), (1001, 0), (10, -1)] {
+        let res = h
+            .gql_vars(query, json!({"size":limit,"start":offset}))
+            .await;
+        assert_eq!(
+            Harness::error_code(&res).as_deref(),
+            Some("bad_request"),
+            "{res}"
+        );
+    }
+    assert_eq!(h.upstream.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn graphql_hides_sites_outside_the_allowlist() {
     let h = harness(|t| t.sites = vec!["guest-site".into()]).await;
     Mock::given(method("GET"))
@@ -291,6 +321,25 @@ async fn graphql_does_not_bypass_id_validation() {
         .await;
     assert_eq!(Harness::error_code(&res).as_deref(), Some("bad_request"));
     assert!(h.upstream.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn graphql_reports_login_pages_instead_of_empty_collections() {
+    let h = default_harness().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<html>sign in here</html>"))
+        .expect(2)
+        .mount(&h.upstream)
+        .await;
+
+    for query in [
+        "{ sites { id } }",
+        r#"{ vouchers(siteId:"default") { id } }"#,
+    ] {
+        let res = h.gql(query).await;
+        assert_eq!(Harness::error_code(&res).as_deref(), Some("upstream_error"));
+        assert!(!res.to_string().contains("sign in here"));
+    }
 }
 
 #[tokio::test]

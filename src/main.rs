@@ -514,13 +514,9 @@ async fn doctor(path: &Path) -> Result<()> {
         println!("    tls        {}", tls_summary(c));
         let upstream =
             unifi_voucher_proxy::upstream::Upstream::new(c, cfg.server.upstream_timeout)?;
-        match upstream.list_sites().await {
-            Ok(body) => {
-                let sites = unifi_voucher_proxy::model::Site::list(&body);
-                println!(
-                    "    reachable  yes — key accepted, {} site(s) visible",
-                    sites.len()
-                );
+        match upstream.probe_sites().await {
+            Ok(count) => {
+                println!("    reachable  yes — key accepted, {count} site(s) visible");
             }
             Err(e) => {
                 println!("    FAILED     {e}");

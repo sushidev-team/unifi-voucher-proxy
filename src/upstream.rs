@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use reqwest::{Method, StatusCode};
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::config::ControllerConfig;
@@ -24,7 +25,42 @@ pub struct Upstream {
 }
 
 /// The Integration API pages voucher reads at 100 by default and caps at 1000.
-const VOUCHER_PAGE_LIMIT: u32 = 1000;
+pub const VOUCHER_PAGE_LIMIT: i32 = 1000;
+
+/// REST and GraphQL each request one page. Only these two numbers are sent
+/// to the controller, never a client-provided query string.
+#[derive(Debug, Default, Deserialize)]
+pub struct VoucherPage {
+    pub limit: Option<i32>,
+    pub offset: Option<i32>,
+}
+
+impl VoucherPage {
+    pub fn bounds(self, default_limit: i32) -> ProxyResult<(i32, i32)> {
+        let limit = self.limit.unwrap_or(default_limit);
+        let offset = self.offset.unwrap_or(0);
+        if !(1..=VOUCHER_PAGE_LIMIT).contains(&limit) || offset < 0 {
+            return Err(ProxyError::BadRequest(format!(
+                "limit must be between 1 and {VOUCHER_PAGE_LIMIT} and offset must be non-negative"
+            )));
+        }
+        Ok((limit, offset))
+    }
+}
+
+// The app verifies a connection using the status of GET /sites. A successful
+// HTML login page would otherwise look like a working connection. Keep the
+// object envelopes used by different firmware versions and bare JSON arrays.
+fn list_response(body: Value) -> ProxyResult<Value> {
+    if body.is_array() || body.is_object() {
+        Ok(body)
+    } else {
+        Err(ProxyError::Upstream {
+            status: StatusCode::BAD_GATEWAY,
+            message: "expected a UniFi Network JSON response, check the controller address".into(),
+        })
+    }
+}
 
 impl Upstream {
     pub fn new(cfg: &ControllerConfig, timeout: Duration) -> Result<Self> {
@@ -50,14 +86,47 @@ impl Upstream {
         self.send(Method::GET, "/sites".to_string(), None).await
     }
 
+    pub(crate) async fn client_sites(&self) -> ProxyResult<Value> {
+        list_response(self.list_sites().await?)
+    }
+
+    /// A captive portal or a console login page can also return HTTP 200.
+    /// Diagnostics require a recognizable site list, including an empty one.
+    pub async fn probe_sites(&self) -> ProxyResult<usize> {
+        let body = self.list_sites().await?;
+        let rows = body
+            .get("data")
+            .or_else(|| body.get("sites"))
+            .unwrap_or(&body);
+        let invalid = || ProxyError::Upstream {
+            status: StatusCode::BAD_GATEWAY,
+            message: "expected a UniFi Network site list, check the controller address".into(),
+        };
+        let rows = rows.as_array().ok_or_else(invalid)?;
+        let count = rows
+            .iter()
+            .filter_map(crate::model::Site::id_from_json)
+            .count();
+        if count == 0 && !rows.is_empty() {
+            return Err(invalid());
+        }
+        Ok(count)
+    }
+
     pub async fn list_vouchers(&self, site: &str) -> ProxyResult<Value> {
+        self.list_voucher_page(site, VoucherPage::default()).await
+    }
+
+    pub async fn list_voucher_page(&self, site: &str, page: VoucherPage) -> ProxyResult<Value> {
         let site = validate_id(site, "site id")?;
+        let (limit, offset) = page.bounds(VOUCHER_PAGE_LIMIT)?;
         self.send(
             Method::GET,
-            format!("/sites/{site}/hotspot/vouchers?limit={VOUCHER_PAGE_LIMIT}"),
+            format!("/sites/{site}/hotspot/vouchers?limit={limit}&offset={offset}"),
             None,
         )
         .await
+        .and_then(list_response)
     }
 
     /// Reads one voucher. Exists for the `revoke_own_only` check, which has to

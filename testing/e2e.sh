@@ -180,6 +180,15 @@ GID=$(gql "$TOKEN" "mutation { createVouchers(siteId: \"$SITE\", input: {name: \
   | python3 -c 'import sys,json; d=json.load(sys.stdin); print((d.get("data") or {}).get("createVouchers",[{}])[0].get("id",""))' 2>/dev/null)
 [ -n "$GID" ] && ok "created a real voucher over GraphQL" || bad "graphql create" "no id returned"
 
+PAGE=$(body -H "X-API-KEY: $TOKEN" "$API/sites/$SITE/hotspot/vouchers?limit=1&offset=1")
+echo "$PAGE" | python3 -c '
+import json,sys
+page=json.load(sys.stdin)
+assert [item["id"] for item in page["data"]] == [sys.argv[1]]
+assert [page[key] for key in ("limit","offset","count","totalCount")] == [1,1,1,2]
+' "$GID" && ok "the second page contains the second voucher" \
+         || bad "voucher pagination" "unexpected voucher or page metadata"
+
 gql "$TOKEN" '{ vouchers(siteId: "../../api/self") { id } }' | grep -q 'bad_request' \
   && ok "graphql enforces id validation too" || bad "graphql id validation" "not refused"
 gql "$RO_TOKEN" "mutation { createVouchers(siteId: \"$SITE\", input: {name: \"x\", count: 1, timeLimitMinutes: 60}) { id } }" \

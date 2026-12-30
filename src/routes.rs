@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use async_graphql_axum::{GraphQLRequest, GraphQLResponse};
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::response::{Html, IntoResponse};
 use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
@@ -14,6 +14,7 @@ use crate::error::{ProxyError, ProxyResult};
 use crate::idempotency::IdempotencyCache;
 use crate::policy::CreateVoucherRequest;
 use crate::state::{Caller, SharedState};
+use crate::upstream::VoucherPage;
 
 /// The UniFi Integration API prefix. Serving the real paths means an existing
 /// client only has to swap its host and key — no client changes, no bespoke
@@ -182,15 +183,12 @@ async fn healthz() -> Json<Value> {
 /// about why.
 async fn readyz(State(state): State<SharedState>) -> impl IntoResponse {
     let live = state.live();
-    match state.readiness.check(live.upstreams()).await {
+    match live.readiness.check(live.upstreams()).await {
         Ok(()) => (axum::http::StatusCode::OK, Json(json!({"status": "ready"}))),
-        Err(reason) => {
-            tracing::warn!(%reason, "readiness probe failed");
-            (
-                axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"status": "not_ready"})),
-            )
-        }
+        Err(_) => (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"status": "not_ready"})),
+        ),
     }
 }
 
@@ -340,7 +338,7 @@ async fn list_sites(State(state): State<SharedState>, caller: Caller) -> ProxyRe
         caller.require_scope(Scope::SitesRead)?;
         caller.charge(live, "sites:list")?;
         let up = Instant::now();
-        let body = live.upstream_for(&caller.token)?.list_sites().await;
+        let body = live.upstream_for(&caller.token)?.client_sites().await;
         upstream = up.elapsed();
         body.map(|b| filter_sites(b, &caller))
     }
@@ -364,25 +362,24 @@ fn filter_sites(body: Value, caller: &Caller) -> Value {
     if caller.token.sites.iter().any(|s| s == "*") {
         return body;
     }
-    let Some(list) = body.get("data").and_then(Value::as_array) else {
+    let Some(list) = crate::model::list_items(&body) else {
         return body;
     };
     let kept: Vec<Value> = list
         .iter()
         .filter(|site| {
-            site.get("id")
-                .and_then(Value::as_str)
-                .is_some_and(|id| caller.token.allows_site(id))
+            crate::model::Site::id_from_json(site).is_some_and(|id| caller.token.allows_site(&id))
         })
         .cloned()
         .collect();
-    json!({ "data": kept })
+    Value::Object([("data".into(), Value::Array(kept))].into_iter().collect())
 }
 
 async fn list_vouchers(
     State(state): State<SharedState>,
     caller: Caller,
     Path(site): Path<String>,
+    uri: axum::http::Uri,
 ) -> ProxyResult<Json<Value>> {
     let started = Instant::now();
     let live = caller.live.as_ref();
@@ -392,8 +389,15 @@ async fn list_vouchers(
         caller.require_scope(Scope::VouchersRead)?;
         caller.require_site(&site)?;
         caller.charge(live, "vouchers:list")?;
+        // Keep malformed requests in the normal authorization and audit flow.
+        let Query(page) = Query::<VoucherPage>::try_from_uri(&uri).map_err(|_| {
+            ProxyError::BadRequest("limit and offset must each be a single integer".into())
+        })?;
         let up = Instant::now();
-        let body = live.upstream_for(&caller.token)?.list_vouchers(&site).await;
+        let body = live
+            .upstream_for(&caller.token)?
+            .list_voucher_page(&site, page)
+            .await;
         upstream = up.elapsed();
         body
     }

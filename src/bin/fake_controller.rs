@@ -36,6 +36,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use clap::Parser;
 use serde_json::{json, Value};
+use unifi_voucher_proxy::upstream::VoucherPage;
 
 #[derive(Parser)]
 #[command(
@@ -156,22 +157,29 @@ async fn list_vouchers(
     State(s): State<Shared>,
     headers: HeaderMap,
     Path(site): Path<String>,
-    Query(q): Query<HashMap<String, String>>,
+    Query(page): Query<VoucherPage>,
 ) -> Reply {
     s.check(&headers)?;
     s.pause().await;
-    let limit: usize = q
-        .get("limit")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(100)
-        .min(1000);
+    let (limit, offset) = page.bounds(100).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"message": e.to_string()})),
+        )
+    })?;
     let store = s.vouchers.read().expect("voucher store poisoned");
-    let rows: Vec<Value> = store
-        .get(&site)
-        .map(|v| v.iter().take(limit).map(Voucher::to_json).collect())
-        .unwrap_or_default();
-    // Reads use the `data` envelope.
-    Ok(Json(json!({ "data": rows })))
+    let vouchers = store.get(&site).map(Vec::as_slice).unwrap_or_default();
+    let rows: Vec<Value> = vouchers
+        .iter()
+        .skip(offset as usize)
+        .take(limit as usize)
+        .map(Voucher::to_json)
+        .collect();
+    let total = vouchers.len();
+    drop(store);
+    Ok(Json(json!({
+        "offset": offset, "limit": limit, "count": rows.len(), "totalCount": total, "data": rows
+    })))
 }
 
 async fn create_vouchers(
