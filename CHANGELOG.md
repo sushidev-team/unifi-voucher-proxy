@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/sushidev-team/unifi-voucher-proxy/compare/v0.2.0...v0.3.0) (2026-12-30)
+
+
+### Features
+
+* **proxy:** paginate voucher lists and validate controller readiness ([#7](https://github.com/sushidev-team/unifi-voucher-proxy/issues/7)) ([d0c5cc7](https://github.com/sushidev-team/unifi-voucher-proxy/commit/d0c5cc7f39394b440135eb3489fb91f05dccff9b))
+
 ## [0.2.0](https://github.com/sushidev-team/unifi-voucher-proxy/compare/v0.1.1...v0.2.0) (2026-12-21)
 
 
