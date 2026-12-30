@@ -6,13 +6,13 @@ on:
   workflow_call:
     inputs:
       push:
-        description: Push to GHCR. False for pull requests.
+        description: Publish only from the approved release workflow.
         type: boolean
         default: false
       version:
         description: >
           Release version without the leading v, e.g. 1.2.3. Set only by the
-          release pipeline; an empty value produces a branch/sha build.
+          release pipeline. An empty value builds local test images.
         type: string
         default: ''
 
@@ -25,6 +25,13 @@ jobs:
   # crate's release profile (fat LTO, codegen-units = 1) is about the worst
   # thing you can hand an emulator: minutes native, tens of minutes emulated.
   build:
+    # CI callers grant read only. Every publication job rechecks the owner.
+    if: >-
+      !inputs.push ||
+      (inputs.version != '' && github.event_name == 'workflow_dispatch' &&
+      github.repository == 'sushidev-team/unifi-voucher-proxy' &&
+      github.ref == 'refs/heads/main' && github.actor_id == '3373530' &&
+      github.triggering_actor == 'leganz' && github.event.inputs.confirm_sha == github.sha)
     name: build ${{ matrix.platform }}
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -35,9 +42,6 @@ jobs:
             runner: ubuntu-latest
           - platform: linux/arm64
             runner: ubuntu-24.04-arm
-    permissions:
-      contents: read
-      packages: write
     steps:
       - uses: actions/checkout@v7
       - uses: docker/setup-buildx-action@v4
@@ -69,10 +73,18 @@ jobs:
           cache-from: type=gha,scope=${{ matrix.platform }}-${{ inputs.version != '' && 'dist' || 'release' }}
           cache-to: type=gha,mode=max,scope=${{ matrix.platform }}-${{ inputs.version != '' && 'dist' || 'release' }}
           # Push by digest only; the tags go on the manifest list in `merge`.
-          # A pull request builds for real but keeps the result in the cache.
+          # Load non-release builds directly into the native runner for testing.
+          tags: ${{ !inputs.push && 'uvp-test:ci' || '' }}
           outputs: ${{ inputs.push
             && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', env.IMAGE)
-            || 'type=cacheonly' }}
+            || 'type=docker' }}
+
+      - name: Test the runtime image against the isolated TLS controller
+        if: ${{ !inputs.push }}
+        run: |
+          docker buildx build --platform "${{ matrix.platform }}" --load \
+            --target fake-controller -t uvp-controller:ci .
+          python3 testing/test_docker.py --image uvp-test:ci --controller-image uvp-controller:ci
 
       - name: Export digest
         if: inputs.push
@@ -93,14 +105,13 @@ jobs:
   # the version tags and `latest` are actually applied.
   merge:
     name: manifest
-    if: inputs.push
+    if: >-
+      inputs.push && inputs.version != '' && github.event_name == 'workflow_dispatch' &&
+      github.repository == 'sushidev-team/unifi-voucher-proxy' &&
+      github.ref == 'refs/heads/main' && github.actor_id == '3373530' &&
+      github.triggering_actor == 'leganz' && github.event.inputs.confirm_sha == github.sha
     needs: build
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-      id-token: write
-      attestations: write
     steps:
       - uses: actions/download-artifact@v7
         with:
@@ -128,8 +139,12 @@ jobs:
             type=semver,pattern={{version}},value=${{ inputs.version }},enable=${{ inputs.version != '' }}
             type=semver,pattern={{major}}.{{minor}},value=${{ inputs.version }},enable=${{ inputs.version != '' }}
             type=raw,value=latest,enable=${{ inputs.version != '' }}
-            type=ref,event=branch,enable=${{ inputs.version == '' }}
             type=sha
+
+      - name: Reject stale builds before moving version tags and latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
 
       - name: Create manifest list
         working-directory: ${{ runner.temp }}/digests

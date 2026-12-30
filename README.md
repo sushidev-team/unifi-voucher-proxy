@@ -596,11 +596,20 @@ cargo test            # includes the end-to-end refusal tests
 docker build -t unifi-voucher-proxy .
 ```
 
-Released images — the version tags and `latest` — are built with
-`PROFILE=dist`, which adds fat LTO. Branch
-and `sha-` images use the default `release` profile, which skips the LTO link
-and builds much faster. To reproduce the bytes behind a release tag, and so the
-attestation below, pass it:
+To run without UniFi hardware, use `python3 testing/test_docker.py`. This builds
+the production image and a separate TLS test controller. The [Docker test
+guide](testing/README.md) covers existing local images and the test data.
+
+CI checks both architectures locally on their native runners. A push to
+`main` prepares a Release Please PR after CI. Merging that PR leaves publication
+pending. Release Please updates the proxy entry in `desktop/Cargo.lock`
+along with the main Cargo lockfile. The desktop app retains its own version.
+
+For publication, `leganz` runs the **release** workflow on `main` with the full
+reviewed release merge SHA in `confirm_sha`. The workflow repeats CI, checks
+the current commit and limits publication and retries to the designated owner.
+Versioned GHCR images and `latest` use `PROFILE=dist` with fat LTO. Reproduce
+the release profile with the following command.
 
 ```sh
 docker build --build-arg PROFILE=dist -t unifi-voucher-proxy .

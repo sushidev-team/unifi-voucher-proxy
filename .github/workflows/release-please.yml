@@ -4,26 +4,66 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      confirm_sha:
+        description: Full main commit SHA approved for publication
+        required: true
+        type: string
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
+
+concurrency:
+  group: proxy-release-main
+  cancel-in-progress: false
 
 jobs:
+  verify:
+    uses: ./.github/workflows/ci.yml
+
   release-please:
-    name: release PR / tag
+    name: release PR / owner-approved tag
+    needs: verify
+    if: >-
+      github.event_name == 'push' ||
+      (github.event_name == 'workflow_dispatch' &&
+      github.repository == 'sushidev-team/unifi-voucher-proxy' &&
+      github.ref == 'refs/heads/main' &&
+      github.actor_id == '3373530' && github.triggering_actor == 'leganz' &&
+      inputs.confirm_sha == github.sha)
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
     runs-on: ubuntu-latest
     outputs:
+      sha: ${{ steps.release.outputs.sha }}
       released: ${{ steps.release.outputs.release_created }}
       version: ${{ steps.release.outputs.version }}
       tag: ${{ steps.release.outputs.tag_name }}
     steps:
+      - name: Require the approved main commit to be current
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          # Only the reviewed version bump can be tagged, never an ordinary feature merge.
+          merge=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" --jq '
+            .[] | select(.merged_at != null and .base.ref == "main" and
+              .head.repo.full_name == .base.repo.full_name and
+              .head.ref == "release-please--branches--main--components--unifi-voucher-proxy")
+            | .merge_commit_sha')
+          test "$merge" = "$GITHUB_SHA"
       - id: release
-        uses: googleapis/release-please-action@v5
+        uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
+          skip-github-release: ${{ github.event_name != 'workflow_dispatch' }}
+          skip-github-pull-request: ${{ github.event_name == 'workflow_dispatch' }}
 
   # The image is built here rather than from a `push: tags` trigger: tags
   # created with GITHUB_TOKEN do not start new workflow runs, so a tag-triggered
@@ -31,7 +71,14 @@ jobs:
   image:
     name: image
     needs: release-please
-    if: needs.release-please.outputs.released == 'true'
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'sushidev-team/unifi-voucher-proxy' &&
+      github.ref == 'refs/heads/main' &&
+      github.actor_id == '3373530' && github.triggering_actor == 'leganz' &&
+      inputs.confirm_sha == github.sha &&
+      needs.release-please.outputs.released == 'true' &&
+      needs.release-please.outputs.sha == github.sha
     permissions:
       contents: read
       packages: write
@@ -49,7 +96,14 @@ jobs:
   binaries:
     name: binary (${{ matrix.target }})
     needs: release-please
-    if: needs.release-please.outputs.released == 'true'
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'sushidev-team/unifi-voucher-proxy' &&
+      github.ref == 'refs/heads/main' &&
+      github.actor_id == '3373530' && github.triggering_actor == 'leganz' &&
+      inputs.confirm_sha == github.sha &&
+      needs.release-please.outputs.released == 'true' &&
+      needs.release-please.outputs.sha == github.sha
     permissions:
       contents: write
     strategy:

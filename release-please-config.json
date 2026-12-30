@@ -5,6 +5,13 @@
       "release-type": "rust",
       "package-name": "unifi-voucher-proxy",
       "changelog-path": "CHANGELOG.md",
+      "extra-files": [
+        {
+          "type": "toml",
+          "path": "desktop/Cargo.lock",
+          "jsonpath": "$.package[?(@.name.value == 'unifi-voucher-proxy' || @.name == 'unifi-voucher-proxy')].version"
+        }
+      ],
       "include-component-in-tag": false,
       "bump-minor-pre-major": true,
       "bump-patch-for-minor-pre-major": false
