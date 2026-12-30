@@ -1,12 +1,40 @@
 # Local end-to-end testing
 
+## Test Docker images without UniFi hardware
+
+From the repository root, run the following with Python 3 and a local Docker
+engine using Linux containers.
+
+```sh
+python3 testing/test_docker.py
+```
+
+The test builds the usual proxy image and the separate `fake-controller`
+Dockerfile target. The test controller listens only on loopback inside the
+network namespace shared with the proxy. The host gets temporary loopback ports
+for the API and Prometheus. A fresh token and TLS fingerprint are used for each
+run. No local configuration, production key or real vouchers are needed.
+
+The test checks readiness and `doctor`, creates 1,003 vouchers, compares REST
+and GraphQL pages, revokes the last voucher and checks the Prometheus counter.
+It cleans up its containers, configuration and temporary image tags on exit.
+To reuse your own local images, supply both tags.
+
+```sh
+docker build -t uvp-test:ci .
+docker build --target fake-controller -t uvp-controller:ci .
+python3 testing/test_docker.py --image uvp-test:ci --controller-image uvp-controller:ci
+```
+
+## Test native binaries
+
 ```sh
 cargo build --bin unifi-voucher-proxy
 cargo build --features testing --bin fake-controller
 ./testing/e2e.sh
 ```
 
-Starts a fake UniFi console, points a real proxy at it and runs ~32 checks
+Starts a fake UniFi console, points a real proxy at it and runs 44 checks
 through both REST and GraphQL: the allowlist, authentication, per-token scopes
 and site limits, request policy, and that neither the controller key nor a
 client token ever reaches the audit log.

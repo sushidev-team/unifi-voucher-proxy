@@ -30,6 +30,19 @@ RUN touch src/main.rs src/lib.rs && \
 
 RUN mkdir /proxy-limits && chown 65532:65532 /proxy-limits && chmod 700 /proxy-limits
 
+# Explicit test target only. The final stage below copies the production
+# binary from the original builder and does not depend on either test stage.
+FROM builder AS test-builder
+RUN cargo build --profile ${PROFILE} --locked --features testing --bin fake-controller
+
+FROM scratch AS fake-controller
+ARG PROFILE=release
+COPY --from=test-builder /build/target/${PROFILE}/fake-controller /fake-controller
+USER 65532:65532
+EXPOSE 8443
+ENTRYPOINT ["/fake-controller"]
+CMD ["--bind", "127.0.0.1:8443"]
+
 FROM scratch
 COPY --from=builder --chown=65532:65532 /proxy-limits/ /var/lib/proxy-limits/
 

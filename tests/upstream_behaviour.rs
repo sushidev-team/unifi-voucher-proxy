@@ -315,6 +315,24 @@ async fn other_client_errors_keep_the_controllers_wording_because_it_is_actionab
 }
 
 #[tokio::test]
+async fn default_voucher_list_fetches_one_full_sized_page() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("{API}/sites/default/hotspot/vouchers")))
+        .and(wiremock::matchers::query_param("limit", "1000"))
+        .and(wiremock::matchers::query_param("offset", "0"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":[]})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let upstream = upstream_for(&server.uri(), Duration::from_secs(5));
+    assert_eq!(
+        upstream.list_vouchers("default").await.unwrap(),
+        json!({"data":[]})
+    );
+}
+
+#[tokio::test]
 async fn reading_one_voucher_reaches_the_right_path() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))

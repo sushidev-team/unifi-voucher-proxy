@@ -22,6 +22,7 @@ use crate::idempotency::IdempotencyCache;
 use crate::model::{Site, Voucher};
 use crate::policy::CreateVoucherRequest;
 use crate::state::{Caller, SharedState};
+use crate::upstream::VoucherPage;
 
 /// Query depth beyond this is refused. The schema is flat, so anything deep is
 /// either a mistake or an attempt to make the server work for nothing.
@@ -166,7 +167,7 @@ impl Query {
         let body = live
             .upstream_for(&caller.token)
             .map_err(to_gql)?
-            .list_sites()
+            .client_sites()
             .await
             .map_err(to_gql)?;
         state
@@ -178,11 +179,13 @@ impl Query {
             .collect())
     }
 
-    /// Vouchers on a site.
+    /// One page of vouchers. The offset starts at zero and the limit defaults to 1000.
     async fn vouchers(
         &self,
         ctx: &Context<'_>,
         site_id: String,
+        limit: Option<i32>,
+        offset: Option<i32>,
     ) -> async_graphql::Result<Vec<Voucher>> {
         let (state, caller) = ctx_parts(ctx)?;
         let live = caller.live.as_ref();
@@ -194,7 +197,7 @@ impl Query {
         let body = live
             .upstream_for(&caller.token)
             .map_err(to_gql)?
-            .list_vouchers(&site_id)
+            .list_voucher_page(&site_id, VoucherPage { limit, offset })
             .await
             .map_err(to_gql)?;
         state

@@ -261,6 +261,14 @@ mod tests {
         drop((first, second));
         let reopened = open();
         assert_eq!(reopened.remaining_today(&device, at), Some(1));
+        // A concurrent writer can encounter a busy database. Check the actual
+        // quota refusal separately with an uncontended connection at noon.
+        let noon = at.replace_time(time::macros::time!(12:00));
+        assert_eq!(
+            reopened.try_charge(&device, 2, noon),
+            Err(Duration::from_secs(12 * 3600))
+        );
+        assert_eq!(reopened.remaining_today(&device, noon), Some(1));
         reopened.refund(&device, 1, at);
         assert_eq!(reopened.remaining_today(&device, at), Some(2));
         let next = at + time::Duration::days(1);

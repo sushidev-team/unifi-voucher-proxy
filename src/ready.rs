@@ -13,6 +13,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use futures_util::{stream, StreamExt, TryStreamExt};
 use tokio::sync::Mutex;
 
 use crate::upstream::Upstream;
@@ -21,6 +22,7 @@ use crate::upstream::Upstream;
 /// caller cannot use `/readyz` to hose the console, short enough that a probe
 /// notices an outage promptly.
 const CACHE_TTL: Duration = Duration::from_secs(10);
+const MAX_PARALLEL_PROBES: usize = 4;
 
 #[derive(Debug)]
 pub struct Readiness {
@@ -60,12 +62,22 @@ impl Readiness {
             }
         }
 
-        let mut outcome = Ok(());
-        for (name, upstream) in upstreams {
-            if let Err(e) = upstream.list_sites().await {
-                outcome = Err(format!("controller '{name}': {e}"));
-                break;
-            }
+        // Keep only a handful of requests in flight. A failure drops the
+        // remaining futures without leaving detached tasks on the runtime.
+        async fn probe((name, upstream): (&String, &Upstream)) -> Result<(), String> {
+            upstream
+                .probe_sites()
+                .await
+                .map(|_| ())
+                .map_err(|error| format!("controller '{name}': {error}"))
+        }
+        let outcome = stream::iter(upstreams.iter().map(probe))
+            .buffer_unordered(MAX_PARALLEL_PROBES)
+            .try_collect::<()>()
+            .await;
+        if let Err(reason) = &outcome {
+            // A cached failure should not produce a log entry per client.
+            tracing::warn!(%reason, "readiness probe failed");
         }
         *last = Some((Instant::now(), outcome.clone()));
         outcome
@@ -115,6 +127,91 @@ mod tests {
         // unauthenticated prober cannot multiply load onto the console.
         for _ in 0..10 {
             assert!(ready.check(&upstreams).await.is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_callers_share_a_bounded_probe_of_all_consoles() {
+        use tokio::sync::{mpsc, oneshot};
+
+        // Hold each response until the test releases it. Sequential checks
+        // would stall before filling the first window.
+        let (started, mut next) = mpsc::unbounded_channel();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().route(
+            SITES,
+            axum::routing::get(move || {
+                let started = started.clone();
+                async move {
+                    let (release, wait) = oneshot::channel::<()>();
+                    started.send(release).unwrap();
+                    wait.await.unwrap();
+                    axum::Json(json!({"data":[]}))
+                }
+            }),
+        );
+        let worker = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let controllers = (0..=MAX_PARALLEL_PROBES)
+            .map(|n| (n.to_string(), upstream(&uri)))
+            .collect();
+        let ready = Readiness::default();
+        let release = async {
+            let mut first = Vec::new();
+            for _ in 0..MAX_PARALLEL_PROBES {
+                first.push(next.recv().await.unwrap());
+            }
+            assert!(next.try_recv().is_err());
+            first.pop().unwrap().send(()).unwrap();
+            // The final controller starts as soon as one slot is released.
+            next.recv().await.unwrap().send(()).unwrap();
+            for response in first {
+                response.send(()).unwrap();
+            }
+        };
+        let (a, b, ()) = tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(
+                ready.check(&controllers),
+                ready.check(&controllers),
+                release
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!((a, b), (Ok(()), Ok(())));
+        assert!(next.try_recv().is_err());
+        worker.abort();
+    }
+
+    #[tokio::test]
+    async fn diagnostics_accept_site_lists_and_reject_unrelated_responses() {
+        let console = MockServer::start().await;
+        let client = upstream(&console.uri());
+        for (body, count) in [
+            (json!([]), Some(0)),
+            (json!({"sites":[{"_id":17},{"id":"office"}]}), Some(2)),
+            (
+                json!({"data":[{"name":"incomplete"},{"id":"guest"}]}),
+                Some(1),
+            ),
+            (json!({"data":[{"name":"incomplete"}]}), None),
+            (json!({"error":"private controller details"}), None),
+            (json!({"data":"not a list"}), None),
+        ] {
+            let _fixture = Mock::given(method("GET"))
+                .and(path(SITES))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .expect(1)
+                .mount_as_scoped(&console)
+                .await;
+            match client.probe_sites().await {
+                Ok(n) => assert_eq!(count, Some(n)),
+                Err(e) => {
+                    assert!(count.is_none());
+                    assert_eq!(e.status(), axum::http::StatusCode::BAD_GATEWAY);
+                    assert!(!e.to_string().contains("private"));
+                }
+            }
         }
     }
 

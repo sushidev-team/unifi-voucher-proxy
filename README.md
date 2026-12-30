@@ -164,13 +164,24 @@ DELETE /proxy/network/integration/v1/sites/{site}/hotspot/vouchers/{id}
 
 GET    /proxy/config    this token's shared client configuration
 GET    /proxy/info      what this token may do
+GET    /proxy/journal   read shared voucher history when enabled
+POST   /proxy/journal   append shared voucher history when enabled
 GET    /openapi.json    this surface as OpenAPI 3.1
 GET    /healthz         liveness, no auth
 GET    /readyz          readiness — is the console reachable — no auth, cached
 ```
 
-Every other path answers `403`, and produces no traffic to your controller at
-all.
+Unknown paths return `403` without contacting the controller. If the controller
+returns an HTML login page on a site or voucher list request, the proxy returns
+`502`. Check the controller address and the Network application.
+
+`GET …/vouchers` returns one page. The default is `limit=1000&offset=0`.
+Use `?limit=1000&offset=1000` for the next page. The proxy accepts limits
+from 1 to 1000 and non-negative offsets up to 2147483647. Repeating either
+parameter or passing an invalid value returns `400`. Each page consumes one
+read request. The proxy preserves the controller's pagination fields when
+present, including `totalCount`. With no total, keep reading until a page
+contains fewer rows than the requested limit.
 
 `POST …/vouchers` takes an optional `Idempotency-Key` header. Repeating the
 request with the same token, site, key and effective body returns the stored result (marked with
@@ -183,6 +194,9 @@ accepted a request can still leave the client uncertain about issuance. Browser-
 origin is listed in `server.cors_allowed_origins` (off by default).
 
 ### GraphQL
+
+`vouchers` accepts the same optional `limit` and `offset` arguments as REST.
+Omit both for the first 1000 entries.
 
 `POST /graphql`, same `X-API-KEY` header. `GET /graphql/schema` returns the SDL;
 set `graphql_playground = true` under `[server]` to also serve GraphiQL at
@@ -198,7 +212,7 @@ query WhatMayIDo {
 }
 
 query Existing {
-  vouchers(siteId: "default") {
+  vouchers(siteId: "default", limit: 100, offset: 0) {
     id code name timeLimitMinutes authorizedGuestCount expired expiresAt
   }
 }
@@ -492,11 +506,14 @@ and [consistent live backups](https://www.sqlite.org/backup.html).
 
 ## When it doesn't work
 
-`GET /readyz` answers whether every configured console is reachable *with a
-key it accepts* — 200 or 503, nothing more, because the endpoint is
-unauthenticated for the sake of orchestrator probes. The result is cached for
-a few seconds, so nobody can use it to hammer your console; the reason for a
-failure goes to the proxy's log.
+`GET /readyz` returns 200 when every configured console accepts its key and
+returns a recognizable site list. An empty list is valid. An HTML login page
+or an unreachable console causes a 503. The unauthenticated response omits
+details. The proxy logs the reason once per failed check.
+
+Concurrent requests share a check, with up to four consoles queried at once.
+The result is cached for ten seconds. Reloading the configuration starts a
+fresh cache, so the next check uses the new controller settings immediately.
 
 For a human, `doctor` does the full walk and names what it finds:
 
@@ -579,11 +596,20 @@ cargo test            # includes the end-to-end refusal tests
 docker build -t unifi-voucher-proxy .
 ```
 
-Released images — the version tags and `latest` — are built with
-`PROFILE=dist`, which adds fat LTO. Branch
-and `sha-` images use the default `release` profile, which skips the LTO link
-and builds much faster. To reproduce the bytes behind a release tag, and so the
-attestation below, pass it:
+To run without UniFi hardware, use `python3 testing/test_docker.py`. This builds
+the production image and a separate TLS test controller. The [Docker test
+guide](testing/README.md) covers existing local images and the test data.
+
+CI checks both architectures locally on their native runners. A push to
+`main` prepares a Release Please PR after CI. Merging that PR leaves publication
+pending. Release Please updates the proxy entry in `desktop/Cargo.lock`
+along with the main Cargo lockfile. The desktop app retains its own version.
+
+For publication, `leganz` runs the **release** workflow on `main` with the full
+reviewed release merge SHA in `confirm_sha`. The workflow repeats CI, checks
+the current commit and limits publication and retries to the designated owner.
+Versioned GHCR images and `latest` use `PROFILE=dist` with fat LTO. Reproduce
+the release profile with the following command.
 
 ```sh
 docker build --build-arg PROFILE=dist -t unifi-voucher-proxy .

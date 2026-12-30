@@ -6,6 +6,7 @@
 //! here by hand and asserted against the router in tests, so it cannot drift
 //! silently.
 
+use crate::upstream::VOUCHER_PAGE_LIMIT;
 use serde_json::{json, Value};
 
 /// The document. Built per call; it is small and the route is authenticated.
@@ -115,10 +116,10 @@ pub fn spec() -> Value {
             },
             "/readyz": {
                 "get": {
-                    "summary": "Readiness. No auth; cached probe of every controller.",
+                    "summary": "Readiness check for all controllers, cached for ten seconds per configuration. No authentication required.",
                     "responses": {
-                        "200": { "description": "Every controller answers with an accepted key" },
-                        "503": { "description": "At least one controller is unreachable or refuses the key; the reason is in the proxy's log" }
+                        "200": { "description": "Every controller returns a valid site list" },
+                        "503": { "description": "At least one controller is unreachable, refuses the key or returns an invalid site list. See the proxy log for details." }
                     }
                 }
             },
@@ -140,15 +141,32 @@ pub fn spec() -> Value {
                 "get": {
                     "summary": "Sites this token may use. Sites outside its allowlist are not listed.",
                     "security": secured(),
-                    "responses": err_responses(json!({ "200": { "description": "Site list, filtered to the token's allowlist" } }))
+                    "responses": err_responses(json!({
+                        "200": { "description": "Site list, filtered to the token's allowlist" },
+                        "502": { "description": "Controller unavailable or unexpected response, such as a login page" }
+                    }))
                 }
             },
             "/proxy/network/integration/v1/sites/{siteId}/hotspot/vouchers": {
                 "get": {
-                    "summary": "Vouchers on a site.",
+                    "summary": "One page of vouchers on a site.",
                     "security": secured(),
-                    "parameters": [site_param()],
-                    "responses": err_responses(json!({ "200": { "description": "Voucher list", "content": { "application/json": { "schema": { "type": "object", "properties": { "data": { "type": "array", "items": { "$ref": "#/components/schemas/Voucher" } } } } } } } }))
+                    "parameters": [
+                        site_param(),
+                        {"name":"limit", "in":"query", "schema":{"type":"integer","minimum":1,"maximum":VOUCHER_PAGE_LIMIT,"default":VOUCHER_PAGE_LIMIT}},
+                        {"name":"offset", "in":"query", "schema":{"type":"integer","minimum":0,"maximum":i32::MAX,"default":0}}
+                    ],
+                    "responses": err_responses(json!({
+                        "200": { "description": "Voucher page with the controller's optional pagination metadata",
+                            "content": {"application/json": {"schema": {"type": "object", "properties": {
+                                "data": {"type":"array","items":{"$ref":"#/components/schemas/Voucher"}},
+                                "offset":{"type":"integer"}, "limit":{"type":"integer"},
+                                "count":{"type":"integer"}, "totalCount":{"type":"integer"}
+                            }}}}
+                        },
+                        "400": { "description": "Invalid or repeated pagination parameter" },
+                        "502": { "description": "Controller unavailable or unexpected response, such as a login page" }
+                    }))
                 },
                 "post": {
                     "summary": "Create vouchers, within the token's ceilings.",
@@ -221,6 +239,27 @@ mod tests {
             );
         }
         assert!(doc["components"]["schemas"]["CreateVoucherRequest"].is_object());
+    }
+
+    #[test]
+    fn voucher_read_documents_the_page_bounds() {
+        let doc = spec();
+        let get =
+            &doc["paths"]["/proxy/network/integration/v1/sites/{siteId}/hotspot/vouchers"]["get"];
+        assert_eq!(get["parameters"][1]["name"], "limit");
+        assert_eq!(
+            get["parameters"][1]["schema"]["maximum"],
+            VOUCHER_PAGE_LIMIT
+        );
+        assert_eq!(get["parameters"][2]["name"], "offset");
+        assert_eq!(get["parameters"][2]["schema"]["default"], 0);
+        assert!(get["responses"]["400"].is_object());
+        for path in [
+            "/proxy/network/integration/v1/sites",
+            "/proxy/network/integration/v1/sites/{siteId}/hotspot/vouchers",
+        ] {
+            assert!(doc["paths"][path]["get"]["responses"]["502"].is_object());
+        }
     }
 
     #[test]

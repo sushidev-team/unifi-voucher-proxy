@@ -476,6 +476,55 @@ async fn info_tells_a_client_exactly_what_it_may_do() {
 }
 
 #[tokio::test]
+async fn app_verification_and_voucher_reads_reject_controller_login_pages() {
+    let h = default_harness().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<html>sign in here</html>"))
+        .expect(2)
+        .mount(&h.upstream)
+        .await;
+
+    for path in ["sites", "sites/default/hotspot/vouchers"] {
+        let response = h
+            .server
+            .get(&format!("{API}/{path}"))
+            .add_header("x-api-key", &h.token)
+            .await;
+        assert_eq!(response.status_code(), 502);
+        assert!(!response.text().contains("sign in here"));
+    }
+}
+
+#[tokio::test]
+async fn scoped_site_lists_handle_bare_arrays_and_legacy_ids_like_the_app() {
+    let h = harness(|t| t.sites = vec!["guest".into(), "17".into()]).await;
+    let rows = json!([{"_id":"guest","desc":"Guest"},{"id":"main"},{"id":17},{"name":"missing"}]);
+    for body in [
+        rows.clone(),
+        json!({"sites":rows}),
+        json!({"sites":rows, "alerts":[]}),
+        json!({"data":rows,"totalCount":4}),
+    ] {
+        let _fixture = Mock::given(method("GET"))
+            .and(path(format!("{API}/sites")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .expect(1)
+            .mount_as_scoped(&h.upstream)
+            .await;
+        let res = h
+            .server
+            .get(&format!("{API}/sites"))
+            .add_header("x-api-key", &h.token)
+            .await;
+        res.assert_status_ok();
+        assert_eq!(
+            res.json::<Value>(),
+            json!({"data":[{"_id":"guest","desc":"Guest"},{"id":17}]})
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_site_response_in_an_unexpected_shape_is_passed_through_untouched() {
     // Site filtering must not silently swallow a response it cannot interpret:
     // returning an empty list would look like "you have no sites" and send the
@@ -513,6 +562,86 @@ async fn a_wildcard_token_sees_the_site_list_unfiltered() {
         .add_header("x-api-key", &h.token)
         .await;
     assert_eq!(res.json::<Value>()["data"].as_array().unwrap().len(), 2);
+}
+
+// --- voucher paging --------------------------------------------------------
+
+#[tokio::test]
+async fn voucher_pages_follow_the_apps_offset_and_preserve_the_controller_envelope() {
+    let h = default_harness().await;
+    let route = format!("{API}/sites/default/hotspot/vouchers");
+    let all: Vec<_> = (0..2001)
+        .map(|id| json!({"id": format!("v{id}")}))
+        .collect();
+    let mut received = Vec::new();
+    for (query, limit, offset) in [
+        ("", 1000, 0),
+        ("?limit=1000&offset=1000", 1000, 1000),
+        ("?offset=2000", 1000, 2000),
+        ("?offset=2001", 1000, 2001),
+        ("?limit=2&offset=1&unused=ignored", 2, 1),
+        ("?limit=1", 1, 0),
+    ] {
+        let rows = &all[offset..all.len().min(offset + limit)];
+        let body = json!({
+            "data": rows, "count": rows.len(),
+            "offset": offset, "limit": limit, "totalCount": all.len(),
+        });
+        Mock::given(method("GET"))
+            .and(path(&route))
+            .and(wiremock::matchers::query_param("limit", limit.to_string()))
+            .and(wiremock::matchers::query_param(
+                "offset",
+                offset.to_string(),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&body))
+            .expect(1)
+            .mount(&h.upstream)
+            .await;
+        let res = h
+            .server
+            .get(&format!("{route}{query}"))
+            .add_header("x-api-key", &h.token)
+            .await;
+        res.assert_status_ok();
+        let page = res.json::<Value>();
+        assert_eq!(page, body);
+        if limit == 1000 {
+            received.extend_from_slice(page["data"].as_array().unwrap());
+        }
+    }
+    assert_eq!(received, all);
+    for call in h.upstream.received_requests().await.unwrap() {
+        assert_eq!(call.url.query_pairs().count(), 2);
+    }
+}
+
+#[tokio::test]
+async fn invalid_voucher_pages_are_reported_locally_after_site_checks() {
+    let h = harness(|t| t.sites = vec!["default".into()]).await;
+    for query in [
+        "limit=0",
+        "limit=1001",
+        "offset=-1",
+        "offset=text",
+        "limit=1&limit=2",
+        "offset=2147483648",
+    ] {
+        let res = h
+            .server
+            .get(&format!("{API}/sites/default/hotspot/vouchers?{query}"))
+            .add_header("x-api-key", &h.token)
+            .await;
+        assert_eq!(res.status_code(), 400, "{query}");
+        assert!(res.json::<Value>()["message"].is_string());
+    }
+    let res = h
+        .server
+        .get(&format!("{API}/sites/other/hotspot/vouchers?offset=bad"))
+        .add_header("x-api-key", &h.token)
+        .await;
+    assert_eq!(res.status_code(), 403);
+    assert!(h.upstream.received_requests().await.unwrap().is_empty());
 }
 
 // --- the pre-authentication budget -----------------------------------------
@@ -1438,6 +1567,38 @@ async fn malformed_idempotency_keys_are_refused_before_anything_happens() {
 }
 
 // --- readiness ---------------------------------------------------------------
+
+#[tokio::test]
+async fn readyz_rechecks_after_a_configuration_change_and_rejects_an_html_login_page() {
+    let mut config = None;
+    let h = harness_with(|_| {}, |cfg| config = Some(cfg.clone())).await;
+    let mut cfg = config.unwrap();
+    Mock::given(method("GET"))
+        .and(path(format!("{API}/sites")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": []})))
+        .expect(2)
+        .mount(&h.upstream)
+        .await;
+    let other = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("{API}/sites")))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<html>login</html>"))
+        .expect(1)
+        .mount(&other)
+        .await;
+    h.server.get("/readyz").await.assert_status_ok();
+    cfg.controller.as_mut().unwrap().host = other.uri();
+    h.state.replace(&cfg).unwrap();
+    for _ in 0..2 {
+        let status = h.server.get("/readyz").await;
+        assert_eq!(status.status_code(), 503);
+        assert_eq!(status.json::<Value>(), json!({"status":"not_ready"}));
+    }
+    h.server.get("/healthz").await.assert_status_ok();
+    cfg.controller.as_mut().unwrap().host = h.upstream.uri();
+    h.state.replace(&cfg).unwrap();
+    h.server.get("/readyz").await.assert_status_ok();
+}
 
 #[tokio::test]
 async fn readyz_reports_ready_without_leaking_and_503_when_the_console_is_gone() {
